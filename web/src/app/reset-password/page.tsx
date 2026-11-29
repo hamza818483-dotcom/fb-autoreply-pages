@@ -20,15 +20,39 @@ export default function ResetPasswordPage() {
   const [ready, setReady] = React.useState(false);
 
   React.useEffect(() => {
-    // Supabase's email link sets a recovery session client-side via the
-    // URL hash; wait for that session before allowing the form to submit.
-    sb.auth.getSession().then(({ data }) => {
-      if (data.session) setReady(true);
-    });
+    let cancelled = false;
+
+    async function init() {
+      // Supabase's recovery email now links straight to this page with
+      // ?token=pkce_...&type=recovery (PKCE flow), not the old #access_token
+      // hash. The Supabase verify redirect for PKCE actually lands here with
+      // a `?code=...` param after hitting /auth/v1/verify, so look for that
+      // first and exchange it for a session explicitly.
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get("code");
+      if (code) {
+        const { error } = await sb.auth.exchangeCodeForSession(code);
+        if (!cancelled) {
+          if (error) setErr(error.message);
+          else setReady(true);
+        }
+        return;
+      }
+
+      // Fallback: old implicit/hash flow, or session already set.
+      const { data } = await sb.auth.getSession();
+      if (!cancelled && data.session) setReady(true);
+    }
+
+    init();
+
     const { data: sub } = sb.auth.onAuthStateChange((event) => {
       if (event === "PASSWORD_RECOVERY" || event === "SIGNED_IN") setReady(true);
     });
-    return () => sub.subscription.unsubscribe();
+    return () => {
+      cancelled = true;
+      sub.subscription.unsubscribe();
+    };
   }, [sb]);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -59,7 +83,13 @@ export default function ResetPasswordPage() {
               পাসওয়ার্ড পরিবর্তন হয়েছে, ড্যাশবোর্ডে নিয়ে যাওয়া হচ্ছে...
             </div>
           ) : !ready ? (
-            <div className="text-[13px] text-muted-foreground text-center py-4">লিংক যাচাই হচ্ছে...</div>
+            err ? (
+              <div className="text-[13px] px-3.5 py-2.5 rounded-xl bg-destructive/10 text-destructive border border-destructive/20 text-center">
+                {err}
+              </div>
+            ) : (
+              <div className="text-[13px] text-muted-foreground text-center py-4">লিংক যাচাই হচ্ছে...</div>
+            )
           ) : (
             <form onSubmit={handleSubmit} className="flex flex-col gap-1">
               {err && (
