@@ -23,11 +23,17 @@ export default function ResetPasswordPage() {
     let cancelled = false;
 
     async function init() {
-      // Supabase's recovery email now links straight to this page with
-      // ?token=pkce_...&type=recovery (PKCE flow), not the old #access_token
-      // hash. The Supabase verify redirect for PKCE actually lands here with
-      // a `?code=...` param after hitting /auth/v1/verify, so look for that
-      // first and exchange it for a session explicitly.
+      // The client now uses implicit flow (see lib/supabase.ts), so Supabase's
+      // recovery link redirects here with the session tokens already in the
+      // URL hash (#access_token=...&type=recovery) — the SDK picks that up
+      // itself and fires PASSWORD_RECOVERY/SIGNED_IN below.
+      //
+      // Fallback for any already-sent PKCE-style links (?code=...&type=
+      // recovery) still sitting in someone's inbox from before this fix.
+      // These can't be exchanged if opened in a different browser/device
+      // than the one that requested the reset (no stored code verifier) —
+      // in that case just surface Supabase's own error instead of hanging
+      // on "verifying" forever.
       const params = new URLSearchParams(window.location.search);
       const code = params.get("code");
       if (code) {
@@ -39,7 +45,6 @@ export default function ResetPasswordPage() {
         return;
       }
 
-      // Fallback: old implicit/hash flow, or session already set.
       const { data } = await sb.auth.getSession();
       if (!cancelled && data.session) setReady(true);
     }

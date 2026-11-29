@@ -7,7 +7,15 @@ const SUPABASE_PUBLISHABLE_KEY =
   "sb_publishable_aQq0-MD_7-rw8sLgAtbJFw_x49dHVmZ";
 
 export function createClient() {
-  return createBrowserClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+  // This app is client-only (no server middleware syncing the PKCE code
+  // verifier into cookies), so the default PKCE flow breaks whenever the
+  // recovery/magic-link email is opened in a different tab, browser, or
+  // device than the one that requested it ("PKCE code verifier not found
+  // in storage"). Implicit flow puts the session tokens directly in the
+  // redirect URL's hash instead, so no stored verifier is needed.
+  return createBrowserClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+    auth: { flowType: "implicit" },
+  });
 }
 
 export const WORKER_BASE_URL = process.env.NEXT_PUBLIC_WORKER_BASE_URL || "";
