@@ -3,7 +3,7 @@ export const runtime = "edge";
 
 import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { ArrowLeft, Download, Menu, MessageCircle, MessageSquareText, ShieldCheck, Sparkles, Video, X } from "lucide-react";
+import { ArrowLeft, Download, LayoutDashboard, Menu, MessageCircle, MessageSquareText, ShieldCheck, Sparkles, Video, X } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { PagesProvider } from "@/components/providers/pages-provider";
 import { createClient } from "@/lib/supabase";
@@ -31,7 +31,14 @@ function Topbar() {
       <span className="font-bold text-[15px] tracking-tight flex-1 truncate min-w-0">
         {profile?.business_name || "FB Auto-Reply"}
       </span>
-      <div className="relative ml-auto shrink-0">
+      <a
+        href="https://atlascourses.com/dashboard"
+        aria-label="Main website Dashboard"
+        className="ml-auto inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-bold text-foreground shadow-sm hover:bg-muted"
+      >
+        <LayoutDashboard size={15} /> Dashboard
+      </a>
+      <div className="relative shrink-0">
         <button
           type="button"
           aria-label={menuOpen ? "Close menu" : "Open menu"}
