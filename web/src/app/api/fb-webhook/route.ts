@@ -116,7 +116,7 @@ async function handleFbEvent(bodyText: string) {
                 const reason = privateResult?.error?.message || privateResult?.error?.error_user_msg || JSON.stringify(privateResult);
                 await dlog.add(`❌ Private reply FAILED\nReason: ${reason}`);
               } else {
-                await dlog.add(`✅ Private (inbox) reply sent${match.private_reply_image_url ? " (image)" : ""}`);
+                await dlog.add(`✅ Private (inbox) reply sent${match.private_reply_image_url ? " (text + image)" : " (text)"}`);
               }
 
               await markReplied(commentId);
@@ -411,18 +411,17 @@ async function replyToComment(commentId: string, message: string, pageAccessToke
 }
 
 async function sendPrivateReply(pageId: string, commentId: string, message: string, pageAccessToken: string, imageUrl?: string | null): Promise<any> {
-  try {
-    const token = pageAccessToken || process.env.PAGE_ACCESS_TOKEN;
-    // Send a private reply through the Page Send API, addressing the
-    // original comment as the recipient. The legacy /private_replies edge
-    // is no longer a reliable supported path. If an image URL is set,
-    // send it as an image attachment message instead of plain text —
-    // Messenger Send API only allows one message type per call, so when
-    // both text and an image are present we send the image (the keyword's
-    // reply text was already posted as the public comment reply).
-    const msg: any = imageUrl
-      ? { attachment: { type: "image", payload: { url: imageUrl, is_reusable: true } } }
-      : { text: message };
+  const token = pageAccessToken || process.env.PAGE_ACCESS_TOKEN;
+
+  // Send a private reply through the Page Send API, addressing the
+  // original comment as the recipient. The legacy /private_replies edge
+  // is no longer a reliable supported path.
+  //
+  // Messenger accepts only one content type per Send API call, so text
+  // and an image must be sent as two sequential messages. Sending only
+  // the attachment (the previous behaviour) silently dropped the inbox
+  // text whenever an image was configured.
+  async function sendOne(msg: any): Promise<any> {
     const res = await fetch(`${GRAPH}/${pageId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -434,8 +433,40 @@ async function sendPrivateReply(pageId: string, commentId: string, message: stri
       signal: AbortSignal.timeout(15000),
     });
     const data = await res.json();
-    if (!res.ok) console.error("[fb-webhook] private reply failed:", JSON.stringify(data));
+    if (!res.ok || data?.error) {
+      console.error("[fb-webhook] private reply failed:", JSON.stringify(data));
+      return data?.error ? data : { error: { message: `Send API HTTP ${res.status}`, ...data } };
+    }
     return data;
+  }
+
+  try {
+    const results: any = {};
+    const text = (message || "").trim();
+
+    if (text) {
+      results.text = await sendOne({ text });
+      if (results.text?.error) return results.text;
+    }
+
+    if (imageUrl) {
+      results.image = await sendOne({
+        attachment: { type: "image", payload: { url: imageUrl, is_reusable: true } },
+      });
+      if (results.image?.error) {
+        return {
+          ...results.image,
+          partial: text ? "text_sent_image_failed" : undefined,
+          text_result: results.text,
+        };
+      }
+    }
+
+    if (!text && !imageUrl) {
+      return { error: { message: "Private reply has neither text nor image" } };
+    }
+
+    return results;
   } catch (e: any) {
     console.error("[fb-webhook] sendPrivateReply error:", e.message);
     return { error: { message: e.message } };
