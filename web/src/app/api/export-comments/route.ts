@@ -153,6 +153,37 @@ async function extractPostId(input: string | null | undefined): Promise<string |
   }
 }
 
+// pfbid links carry no numeric post id, and Graph rejects the bare pfbid
+// (and the bare profile id) with "(#12) singular statuses API is
+// deprecated". The public post page's og:url/canonical ends with the real
+// numeric post id (/<slug>/<postId>/), so resolve it from there and build
+// the composite "<pageId>_<postId>" id Graph accepts. Verified live
+// 2026-12-14: permalink_url does NOT contain the pfbid, so scanning the
+// page's post list for it never matches.
+async function resolvePfbidPostId(postUrl: string, pageId: string): Promise<string | null> {
+  let u: URL;
+  try {
+    u = new URL(postUrl);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)facebook\.com$/.test(u.hostname)) return null;
+  try {
+    const res = await fetch(u.toString(), {
+      headers: { "User-Agent": "facebookexternalhit/1.1" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const m =
+      html.match(/property="og:url"\s+content="[^"]*\/(\d+)\/?"/) ||
+      html.match(/rel="canonical"\s+href="[^"]*\/(\d+)\/?"/);
+    return m ? `${pageId}_${m[1]}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function POST(request: Request) {
   try {
     const { post_url, page_id, access_token: userAccessToken } = await request.json();
@@ -179,17 +210,46 @@ export async function POST(request: Request) {
     const pageAccessToken = ownRows[0].page_access_token;
     const pageFbId = page_id; // this page's own FB page id — used to drop its auto-replies below
 
+    let resolvedPostId = postId;
+    if (String(postId).startsWith("pfbid")) {
+      const resolved = await resolvePfbidPostId(post_url, page_id);
+      if (!resolved) {
+        return jsonResp({ error: "এই pfbid লিংক থেকে পোস্ট আইডি বের করা যায়নি — পোস্ট আইডি (pageid_postid) দিয়ে চেষ্টা করুন" }, 404);
+      }
+      resolvedPostId = resolved;
+    }
+    // Bare numeric id (username-form link): composite first (bare status
+    // ids hit the deprecated singular endpoint), bare as fallback for
+    // video/reel objects that only exist under their own id.
+    const candidates = /^\d+$/.test(resolvedPostId)
+      ? [`${page_id}_${resolvedPostId}`, resolvedPostId]
+      : [resolvedPostId];
+
     const comments: { id: string; fromId: string | null; name: string | null; message: string; time: string }[] = [];
-    let nextUrl: string | null =
-      `${GRAPH}/${encodeURIComponent(postId)}/comments?fields=id,from{id,name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
     let fbTotalCount: number | null = null;
     let guard = 0;
-    while (nextUrl && guard < 100) {
-      guard++;
-      const r = await fetch(nextUrl, { signal: AbortSignal.timeout(15000) });
+    let nextUrl: string | null = null;
+    let firstData: any = null;
+    for (const candidate of candidates) {
+      const url = `${GRAPH}/${encodeURIComponent(candidate)}/comments?fields=id,from{id,name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
       const data: any = await r.json();
-      if (!r.ok) {
+      if (r.ok) {
+        resolvedPostId = candidate;
+        firstData = data;
+        break;
+      }
+      if (candidate === candidates[candidates.length - 1]) {
         return jsonResp({ error: `Facebook error: ${data?.error?.message || r.status}` }, 502);
+      }
+    }
+    while (firstData || nextUrl) {
+      guard++;
+      if (guard > 100) break;
+      const data: any = firstData || (await (await fetch(nextUrl!, { signal: AbortSignal.timeout(15000) })).json());
+      firstData = null;
+      if (data?.error) {
+        return jsonResp({ error: `Facebook error: ${data.error.message}` }, 502);
       }
       if (fbTotalCount === null && data.summary && typeof data.summary.total_count === "number") {
         fbTotalCount = data.summary.total_count;
@@ -288,7 +348,7 @@ export async function POST(request: Request) {
 
     return jsonResp({
       ok: true,
-      post_id: postId,
+      post_id: resolvedPostId,
       total_comments: realComments.length,
       unique_commenters: grouped.length,
       commenters_with_id: grouped.filter((entry) => Boolean(entry.commenterId)).length,

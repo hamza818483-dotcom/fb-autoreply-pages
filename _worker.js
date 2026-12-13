@@ -885,24 +885,35 @@ async function handleExportComments(request, env) {
     }
     const pageAccessToken = ownRows[0].page_access_token;
 
-    // pfbid link: resolve to the real post id by scanning the page's
-    // recent posts — permalink_url carries the same pfbid.
+    // pfbid link: permalink_url does NOT contain the pfbid (verified live
+    // 2026-12-14), so resolve the numeric post id from the public page's
+    // og:url/canonical (ends /<slug>/<postId>/) and build the composite
+    // "<pageId>_<postId>" id Graph accepts.
     let resolvedPostId = postId;
     if (String(postId).startsWith("pfbid")) {
       resolvedPostId = null;
-      let listUrl = `${GRAPH}/${encodeURIComponent(page_id)}/posts?fields=id,permalink_url&limit=100&access_token=${encodeURIComponent(pageAccessToken)}`;
-      for (let hop = 0; hop < 10 && listUrl && !resolvedPostId; hop++) {
-        const lr = await fetch(listUrl, { signal: AbortSignal.timeout(15000) });
-        const ld = await lr.json();
-        if (!lr.ok) return jsonResp({ error: `Facebook error: ${ld?.error?.message || lr.status}` }, 502);
-        for (const p of ld.data || []) {
-          if ((p.permalink_url || "").includes(postId)) { resolvedPostId = p.id; break; }
+      try {
+        const u = new URL(post_url);
+        if (/(^|\.)facebook\.com$/.test(u.hostname)) {
+          const pr = await fetch(u.toString(), {
+            headers: { "User-Agent": "facebookexternalhit/1.1" },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (pr.ok) {
+            const html = await pr.text();
+            const m =
+              html.match(/property="og:url"\s+content="[^"]*\/(\d+)\/?"/) ||
+              html.match(/rel="canonical"\s+href="[^"]*\/(\d+)\/?"/);
+            if (m) resolvedPostId = `${page_id}_${m[1]}`;
+          }
         }
-        listUrl = ld.paging?.next || null;
-      }
+      } catch (e) { /* fall through to 404 below */ }
       if (!resolvedPostId) {
-        return jsonResp({ error: "এই pfbid লিংকের পোস্ট পেজের সাম্প্রতিক পোস্টে পাওয়া যায়নি — পোস্ট আইডি (pageid_postid) দিয়ে চেষ্টা করুন" }, 404);
+        return jsonResp({ error: "এই pfbid লিংক থেকে পোস্ট আইডি বের করা যায়নি — পোস্ট আইডি (pageid_postid) দিয়ে চেষ্টা করুন" }, 404);
       }
+    } else if (/^\d+$/.test(String(postId))) {
+      // Bare numeric status id hits the deprecated singular endpoint.
+      resolvedPostId = `${page_id}_${postId}`;
     }
 
     // Paginate top-level comments. summary=true gives Facebook's own total
