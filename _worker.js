@@ -599,6 +599,13 @@ function extractPostIdSync(input) {
     // .../posts/123456  or  .../videos/123456  or  .../photos/.../123456
     const m = u.pathname.match(/\/(posts|videos|photos|reel)\/(?:[^/]+\/)?(\d+)/);
     if (m) return m[2];
+    // .../<profile-id>/posts/pfbidXXXX — pfbid is opaque, no numeric post
+    // id in the URL. Return the pfbid; caller resolves it via the page's
+    // post list (permalink_url contains the same pfbid). NEVER fall back
+    // to the profile id segment — Graph treats it as a singular status
+    // and errors "(#12) singular statuses API is deprecated".
+    const pf = u.pathname.match(/\/(pfbid[\w]+)/);
+    if (pf) return pf[1];
     // Share links (/share/p/XXXX/ or /share/v/XXXX/ or /share/r/XXXX/) and
     // any other FB path have no numeric ID embedded — caller must resolve
     // the redirect first and re-parse.
@@ -878,11 +885,31 @@ async function handleExportComments(request, env) {
     }
     const pageAccessToken = ownRows[0].page_access_token;
 
+    // pfbid link: resolve to the real post id by scanning the page's
+    // recent posts — permalink_url carries the same pfbid.
+    let resolvedPostId = postId;
+    if (String(postId).startsWith("pfbid")) {
+      resolvedPostId = null;
+      let listUrl = `${GRAPH}/${encodeURIComponent(page_id)}/posts?fields=id,permalink_url&limit=100&access_token=${encodeURIComponent(pageAccessToken)}`;
+      for (let hop = 0; hop < 10 && listUrl && !resolvedPostId; hop++) {
+        const lr = await fetch(listUrl, { signal: AbortSignal.timeout(15000) });
+        const ld = await lr.json();
+        if (!lr.ok) return jsonResp({ error: `Facebook error: ${ld?.error?.message || lr.status}` }, 502);
+        for (const p of ld.data || []) {
+          if ((p.permalink_url || "").includes(postId)) { resolvedPostId = p.id; break; }
+        }
+        listUrl = ld.paging?.next || null;
+      }
+      if (!resolvedPostId) {
+        return jsonResp({ error: "এই pfbid লিংকের পোস্ট পেজের সাম্প্রতিক পোস্টে পাওয়া যায়নি — পোস্ট আইডি (pageid_postid) দিয়ে চেষ্টা করুন" }, 404);
+      }
+    }
+
     // Paginate top-level comments. summary=true gives Facebook's own total
     // count, which we surface alongside the unique-commenter count (ours)
     // since the two can differ when one person comments more than once.
     const comments = [];
-    let nextUrl = `${GRAPH}/${encodeURIComponent(postId)}/comments?fields=from{name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
+    let nextUrl = `${GRAPH}/${encodeURIComponent(resolvedPostId)}/comments?fields=from{name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
     let fbTotalCount = null;
     let guard = 0;
     while (nextUrl && guard < 100) {
@@ -929,7 +956,7 @@ async function handleExportComments(request, env) {
 
     return jsonResp({
       ok: true,
-      post_id: postId,
+      post_id: resolvedPostId,
       total_comments: fbTotalCount ?? comments.length,
       unique_commenters: uniqueCommenters.length,
       top_commenter: topCommenter ? { name: topCommenter[0], count: topCommenter[1] } : null,
