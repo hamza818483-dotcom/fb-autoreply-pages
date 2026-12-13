@@ -67,21 +67,46 @@ function parseCsv(text: string): Record<string, string>[] {
 }
 
 function rowsFromCsv(csv: string): CommentRow[] {
-  return parseCsv(csv)
-    .map((r) => {
-      const allComments = (r.all_comments || "")
-        .split("|")
-        .map((m) => m.trim())
-        .filter(Boolean);
-      const total = parseInt(r.total_comments || "", 10);
-      return {
-        id: (r.commenter_id || "").trim(),
-        name: (r.name || "").trim(),
-        totalComments: Number.isFinite(total) ? total : allComments.length,
-        allComments,
-      };
-    })
-    .filter((r) => r.name.length > 0);
+  // Accept the current Collector format (name,total_comments,comments —
+  // comments = unique comments, comma-separated; total_comments counts
+  // repeats too), the previous format (...,all_comments joined with " | "),
+  // header aliases, and one-row-per-comment CSVs (name,message). Rows for
+  // the same account are merged: unique comments union, total kept.
+  const byKey = new Map<string, CommentRow & { explicitTotal: boolean }>();
+  for (const r of parseCsv(csv)) {
+    const name = (r.name || r.commenter_name || r["commenter name"] || "").trim();
+    if (!name) continue;
+    const legacy = r.all_comments !== undefined && r.comments === undefined && r.comment === undefined;
+    const rawComments = r.comments ?? r.comment ?? r.all_comments ?? r.message ?? "";
+    const comments = rawComments
+      .split(legacy ? "|" : ",")
+      .map((m) => m.trim())
+      .filter(Boolean);
+    const total = parseInt(r.total_comments || r.total_comment || r["total comment"] || r.total || "", 10);
+    const id = (r.commenter_id || "").trim();
+    const key = id ? `id:${id}` : `name:${name.toLowerCase()}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        id,
+        name,
+        totalComments: Number.isFinite(total) ? total : Math.max(comments.length, 1),
+        allComments: [...new Set(comments)],
+        explicitTotal: Number.isFinite(total),
+      });
+    } else {
+      existing.allComments = [...new Set([...existing.allComments, ...comments])];
+      if (Number.isFinite(total)) {
+        existing.totalComments = existing.explicitTotal
+          ? Math.max(existing.totalComments, total)
+          : total;
+        existing.explicitTotal = true;
+      } else if (!existing.explicitTotal) {
+        existing.totalComments += Math.max(comments.length, 1);
+      }
+    }
+  }
+  return [...byKey.values()].map(({ explicitTotal, ...row }) => row);
 }
 
 export default function RandomWinnerPage() {
@@ -202,7 +227,7 @@ export default function RandomWinnerPage() {
         <Card className="text-center">
           <p className="text-xs text-muted-foreground mb-4 leading-relaxed">
             Comment Collector দিয়ে কমেন্ট সংগ্রহ করে সরাসরি এখানে স্পিন করো, অথবা আগের ডাউনলোড করা
-            Collector CSV (name, total_comments, all_comments কলাম) আপলোড করো।
+            Collector CSV (name, total_comments, comments কলাম) আপলোড করো।
           </p>
           <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
             <Button asChild>

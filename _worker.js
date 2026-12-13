@@ -920,7 +920,7 @@ async function handleExportComments(request, env) {
     // count, which we surface alongside the unique-commenter count (ours)
     // since the two can differ when one person comments more than once.
     const comments = [];
-    let nextUrl = `${GRAPH}/${encodeURIComponent(resolvedPostId)}/comments?fields=from{name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
+    let nextUrl = `${GRAPH}/${encodeURIComponent(resolvedPostId)}/comments?fields=from{id,name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
     let fbTotalCount = null;
     let guard = 0;
     while (nextUrl && guard < 100) {
@@ -935,7 +935,9 @@ async function handleExportComments(request, env) {
       }
       for (const c of data.data || []) {
         comments.push({
-          name: c.from?.name || "অজানা",
+          id: c.id || "",
+          commenterId: c.from?.id ? String(c.from.id) : "",
+          name: c.from?.name || "",
           message: (c.message || "").replace(/\r?\n/g, " ").trim(),
           time: c.created_time || "",
         });
@@ -943,26 +945,44 @@ async function handleExportComments(request, env) {
       nextUrl = data.paging?.next || null;
     }
 
-    // Unique commenters by name (no FB user ID kept) — so a giveaway can
-    // give everyone one entry regardless of how many times they commented.
+    // Unique commenters by FB ID when present, else per comment (unknown
+    // authors are not merged into one person).
+    const displayName = (c) => c.name.trim() || `Unknown user #${c.id ? c.id.split("_").pop() : "?"}`;
     const seen = new Set();
     const uniqueCommenters = [];
+    const topCounts = {};
     for (const c of comments) {
-      const key = c.name.trim().toLowerCase();
+      const key = c.commenterId ? `id:${c.commenterId}` : `comment:${c.id}`;
       if (!seen.has(key)) {
         seen.add(key);
-        uniqueCommenters.push(c.name.trim());
+        uniqueCommenters.push(displayName(c));
       }
+      topCounts[key] = topCounts[key] || { name: displayName(c), count: 0 };
+      topCounts[key].count++;
+      if (c.name.trim()) topCounts[key].name = c.name.trim();
     }
-    const topCounts = {};
-    for (const c of comments) topCounts[c.name] = (topCounts[c.name] || 0) + 1;
-    const topCommenter = Object.entries(topCounts).sort((a, b) => b[1] - a[1])[0] || null;
+    const topCommenter = Object.values(topCounts).sort((a, b) => b.count - a.count)[0] || null;
 
-    // CSV: name,message,time — quoted + escaped so commas/quotes in
-    // comments don't break columns.
-    const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
-    const csvLines = ["name,message,time"];
-    for (const c of comments) csvLines.push([esc(c.name), esc(c.message), esc(c.time)].join(","));
+    // CSV format (user, 2026-12-14): name,total_comments,comments first.
+    // total_comments counts EVERY comment by the account (repeats too);
+    // comments lists each UNIQUE comment once, comma-separated.
+    // commenter_id stays last for Random Winner same-name dedupe.
+    const byCommenter = new Map();
+    for (const c of comments) {
+      const shortId = c.id ? c.id.split("_").pop() : "?";
+      const name = c.name.trim() || `Unknown user #${shortId}`;
+      const key = c.commenterId ? `id:${c.commenterId}` : `comment:${c.id || shortId}`;
+      if (!byCommenter.has(key)) byCommenter.set(key, { commenterId: c.commenterId, name, messages: [] });
+      const entry = byCommenter.get(key);
+      entry.messages.push(c.message);
+      if (c.name.trim()) entry.name = c.name.trim();
+    }
+    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const csvLines = ["name,total_comments,comments,commenter_id"];
+    for (const entry of [...byCommenter.values()].sort((a, b) => b.messages.length - a.messages.length)) {
+      const uniqueComments = [...new Set(entry.messages.map((m) => m.trim()).filter(Boolean))];
+      csvLines.push([esc(entry.name), esc(entry.messages.length), esc(uniqueComments.join(", ")), esc(entry.commenterId)].join(","));
+    }
     const csv = csvLines.join("\n");
 
     return jsonResp({

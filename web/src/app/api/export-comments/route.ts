@@ -334,14 +334,19 @@ export async function POST(request: Request) {
     const topCommenter = grouped[0] ? { name: grouped[0].name, count: grouped[0].messages.length } : null;
 
     const esc = (value: unknown) => `"${String(value ?? "").replace(/"/g, '""')}"`;
-    const csvLines = ["commenter_id,name,total_comments,comment_ids,all_comments"];
+    // CSV format (user, 2026-12-14): name,total_comments,comments first.
+    // total_comments counts EVERY comment by the account (the same comment
+    // posted many times counts each time); comments lists each UNIQUE
+    // comment once, comma-separated. commenter_id stays last so Random
+    // Winner can tell two same-name people apart.
+    const csvLines = ["name,total_comments,comments,commenter_id"];
     for (const entry of grouped) {
+      const uniqueComments = [...new Set(entry.messages.map((m) => m.trim()).filter(Boolean))];
       csvLines.push([
-        esc(entry.commenterId),
         esc(entry.name),
         esc(entry.messages.length),
-        esc(entry.commentIds.join(" | ")),
-        esc(entry.messages.join(" | ")),
+        esc(uniqueComments.join(", ")),
+        esc(entry.commenterId),
       ].join(","));
     }
     const csv = csvLines.join("\n");
