@@ -110,6 +110,7 @@ async function handleFbEvent(bodyText, env) {
 
           // Skip the page's own comments/replies (avoids reacting/replying to itself)
           if (fromId && fromId === webhookPageId) continue;
+          await saveCommenterName(commentId, webhookPageId, value.post_id || null, fromId || null, (value.from && value.from.name) || null, value.message || null, env);
 
           // One debug log per comment — accumulates steps, sent/edited as a
           // single Telegram message instead of spamming one message per step.
@@ -356,6 +357,19 @@ async function matchKeyword(message, pageId, env) {
     console.error("[fb-webhook] Supabase keyword lookup failed:", e.message);
   }
   return null;
+}
+
+
+async function saveCommenterName(commentId, pageId, postId, fromId, fromName, message, env) {
+  if (!commentId || !fromName) return;
+  try {
+    await fetch(`${SB_URL}/rest/v1/commenter_names`, {
+      method: "POST",
+      headers: { apikey: dbKey(env), Authorization: `Bearer ${dbKey(env)}`, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates" },
+      body: JSON.stringify({ comment_id: String(commentId), page_id: String(pageId), post_id: postId ? String(postId) : null, from_id: fromId ? String(fromId) : null, from_name: String(fromName), message: message ? String(message).slice(0, 500) : null }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (e) { console.error("[fb-webhook] saveCommenterName failed:", e.message); }
 }
 
 // Check if we've already replied to this comment (prevents duplicate replies
@@ -950,6 +964,19 @@ async function handleExportComments(request, env) {
     // The Page's own reply names the student ("প্রিয় শিক্ষার্থী <name>,")
     // and carries parent{id}; recover the real name from there, then drop
     // the Page's own replies from the export. Verified live 2026-12-14.
+    try {
+      const barePost = String(resolvedPostId).split("_").pop();
+      const nr = await fetch(`${SB_URL}/rest/v1/commenter_names?or=(post_id.eq.${encodeURIComponent(String(resolvedPostId))},post_id.eq.${encodeURIComponent(barePost || "")})&select=comment_id,from_id,from_name&limit=5000`, { headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}` }, signal: AbortSignal.timeout(10000) });
+      const rows = await nr.json();
+      if (Array.isArray(rows)) {
+        const bySuffix = new Map(rows.map((r) => [String(r.comment_id).split("_").pop(), r]));
+        for (const c of comments) {
+          const hit = bySuffix.get(String(c.id).split("_").pop());
+          if (hit && hit.from_name && !c.name) c.name = String(hit.from_name);
+          if (hit && hit.from_id && !c.commenterId) c.commenterId = String(hit.from_id);
+        }
+      }
+    } catch (e) { /* name lookup is best-effort */ }
     const nameByParent = new Map();
     for (const c of comments) {
       if (!c.parentId || String(c.commenterId) !== String(page_id)) continue;

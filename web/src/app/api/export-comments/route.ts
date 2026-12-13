@@ -305,6 +305,29 @@ export async function POST(request: Request) {
     // ("প্রিয় শিক্ষার্থী <name>, ...") and carries parent{id} pointing at
     // that comment — recover the real name from there. Verified live
     // 2026-12-14: 3 of 4 Unknown commenters recovered this way.
+    // Primary name source: webhook-captured names (value.from.name stored
+    // in commenter_names at comment time) — Graph hides `from` on reads,
+    // so this is what guarantees every commenter's real name in the CSV.
+    try {
+      const barePost = String(resolvedPostId).split("_").pop();
+      const nr = await fetch(
+        `${SB_URL}/rest/v1/commenter_names?or=(post_id.eq.${encodeURIComponent(String(resolvedPostId))},post_id.eq.${encodeURIComponent(barePost || "")})&select=comment_id,from_id,from_name&limit=5000`,
+        { headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}` }, signal: AbortSignal.timeout(10000) }
+      );
+      const rows: any = await nr.json();
+      if (Array.isArray(rows)) {
+        const bySuffix = new Map<string, any>();
+        for (const r of rows) bySuffix.set(String(r.comment_id).split("_").pop(), r);
+        for (const c of comments) {
+          const hit = bySuffix.get(String(c.id).split("_").pop());
+          if (hit?.from_name && !c.name) c.name = String(hit.from_name);
+          if (hit?.from_id && !c.fromId) c.fromId = String(hit.from_id);
+        }
+      }
+    } catch (e: any) {
+      console.warn("[export-comments] commenter_names lookup failed:", e?.message);
+    }
+
     const nameByParent = new Map<string, string>();
     for (const c of comments) {
       if (!c.parentId || !(pageFbId && c.fromId === String(pageFbId))) continue;

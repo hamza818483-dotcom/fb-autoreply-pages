@@ -90,6 +90,12 @@ async function handleFbEvent(bodyText: string) {
 
           if (fromId && fromId === webhookPageId) continue;
 
+          // Graph hides commenter `from` on later reads (privacy), but the
+          // webhook payload carries value.from.name — store it so Comment
+          // Collector CSVs always have every commenter's real name
+          // (user 2026-12-14: shobar nam thakbe, Unknown ektao na).
+          await saveCommenterName(commentId, webhookPageId, value.post_id || null, fromId || null, (value.from && value.from.name) || null, value.message || null);
+
           const dlog = await Debug.start(webhookPageId, `Comment: "${message}"\nID: ${commentId}`);
 
           const reactResult = await reactToComment(commentId, pageConfig.page_access_token, dlog);
@@ -339,6 +345,25 @@ async function matchKeyword(
     console.error("[fb-webhook] Supabase keyword lookup failed:", e.message);
   }
   return null;
+}
+
+async function saveCommenterName(commentId: string, pageId: string, postId: string | null, fromId: string | null, fromName: string | null, message: string | null) {
+  if (!commentId || !fromName) return;
+  try {
+    await fetch(`${SB_URL}/rest/v1/commenter_names`, {
+      method: "POST",
+      headers: {
+        apikey: dbKey(),
+        Authorization: `Bearer ${dbKey()}`,
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates",
+      },
+      body: JSON.stringify({ comment_id: String(commentId), page_id: String(pageId), post_id: postId ? String(postId) : null, from_id: fromId ? String(fromId) : null, from_name: String(fromName), message: message ? String(message).slice(0, 500) : null }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (e: any) {
+    console.error("[fb-webhook] saveCommenterName failed:", e.message);
+  }
 }
 
 async function hasReplied(commentId: string): Promise<boolean> {
