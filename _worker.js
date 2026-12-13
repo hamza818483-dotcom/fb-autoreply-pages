@@ -136,13 +136,14 @@ async function handleFbEvent(bodyText, env) {
                 await dlog.add(`✅ Replied (keyword)`);
               }
 
-              const privateMsg = match.private_reply || match.reply;
-              const privateResult = await sendPrivateReply(commentId, privateMsg, pageConfig.page_access_token, env);
-              if (!privateResult || privateResult.error) {
-                const reason = privateResult?.error?.message || privateResult?.error?.error_user_msg || JSON.stringify(privateResult);
-                await dlog.add(`❌ Private reply FAILED\nReason: ${reason}`);
-              } else {
-                await dlog.add(`✅ Private (inbox) reply sent`);
+              if (match.private_reply.trim()) {
+                const privateResult = await sendPrivateReply(commentId, match.private_reply, pageConfig.page_access_token, env);
+                if (!privateResult || privateResult.error) {
+                  const reason = privateResult?.error?.message || privateResult?.error?.error_user_msg || JSON.stringify(privateResult);
+                  await dlog.add(`❌ Private reply FAILED\nReason: ${reason}`);
+                } else {
+                  await dlog.add(`✅ Private (inbox) reply sent`);
+                }
               }
 
               await markReplied(commentId, env);
@@ -345,7 +346,7 @@ async function matchKeyword(message, pageId, env) {
       if (hit) {
         return {
           reply: row.reply || "",
-          private_reply: row.private_reply || row.reply || "",
+          private_reply: row.private_reply || "",
           matchedKeyword: hit,
         };
       }

@@ -102,21 +102,37 @@ async function handleFbEvent(bodyText: string) {
             await dlog.add(`✅ Keyword matched: "${match.matchedKeyword || ""}"`);
             const alreadyReplied = await hasReplied(commentId);
             if (!alreadyReplied) {
-              const replyText = fromId ? `@[${fromId}] ${match.reply}` : match.reply;
-              const replyResult = await replyToComment(commentId, replyText, pageConfig.page_access_token, match.reply_image_url);
-              if (!replyResult || replyResult.error) {
-                await dlog.add(`❌ Keyword-reply FAILED\n${JSON.stringify(replyResult)}`);
-              } else {
-                await dlog.add(`✅ Replied (keyword)${match.reply_image_url ? " + image" : ""}`);
+              // Each field stands on its own: comment reply uses only
+              // reply/reply_image_url, inbox uses only
+              // private_reply/private_reply_image_url. No cross-fallback —
+              // an empty inbox image must not borrow the comment image.
+              if (match.reply.trim() || match.reply_image_url) {
+                const replyText = match.reply.trim()
+                  ? fromId
+                    ? `@[${fromId}] ${match.reply}`
+                    : match.reply
+                  : "";
+                const replyResult = await replyToComment(commentId, replyText, pageConfig.page_access_token, match.reply_image_url);
+                if (!replyResult || replyResult.error) {
+                  await dlog.add(`❌ Keyword-reply FAILED\n${JSON.stringify(replyResult)}`);
+                } else {
+                  await dlog.add(`✅ Replied (keyword)${match.reply_image_url ? " + image" : ""}`);
+                }
               }
 
-              const privateMsg = match.private_reply || match.reply;
-              const privateResult = await sendPrivateReply(webhookPageId, commentId, privateMsg, pageConfig.page_access_token, match.private_reply_image_url);
-              if (!privateResult || privateResult.error) {
-                const reason = privateResult?.error?.message || privateResult?.error?.error_user_msg || JSON.stringify(privateResult);
-                await dlog.add(`❌ Private reply FAILED\nReason: ${reason}`);
-              } else {
-                await dlog.add(`✅ Private (inbox) reply sent${match.private_reply_image_url ? " (text + image)" : " (text)"}`);
+              if (match.private_reply.trim() || match.private_reply_image_url) {
+                const privateResult = await sendPrivateReply(webhookPageId, commentId, match.private_reply, pageConfig.page_access_token, match.private_reply_image_url);
+                if (!privateResult || privateResult.error) {
+                  const reason = privateResult?.error?.message || privateResult?.error?.error_user_msg || JSON.stringify(privateResult);
+                  await dlog.add(`❌ Private reply FAILED\nReason: ${reason}`);
+                } else {
+                  const kind = match.private_reply_image_url
+                    ? match.private_reply.trim()
+                      ? "image + text"
+                      : "image"
+                    : "text";
+                  await dlog.add(`✅ Private (inbox) reply sent (${kind})`);
+                }
               }
 
               await markReplied(commentId);
@@ -311,10 +327,10 @@ async function matchKeyword(
       if (hit) {
         return {
           reply: row.reply || "",
-          private_reply: row.private_reply || row.reply || "",
+          private_reply: row.private_reply || "",
           matchedKeyword: hit,
           reply_image_url: row.reply_image_url || null,
-          private_reply_image_url: row.private_reply_image_url || row.reply_image_url || null,
+          private_reply_image_url: row.private_reply_image_url || null,
         };
       }
     }
@@ -417,10 +433,11 @@ async function sendPrivateReply(pageId: string, commentId: string, message: stri
   // original comment as the recipient. The legacy /private_replies edge
   // is no longer a reliable supported path.
   //
-  // Messenger accepts only one content type per Send API call, so text
-  // and an image must be sent as two sequential messages. Sending only
-  // the attachment (the previous behaviour) silently dropped the inbox
-  // text whenever an image was configured.
+  // Messenger accepts only one content type per Send API call, so an
+  // image and text must be sent as two sequential messages — image
+  // first, then text (user order). Sending only the attachment (the
+  // previous behaviour) silently dropped the inbox text whenever an
+  // image was configured.
   async function sendOne(msg: any): Promise<any> {
     const res = await fetch(`${GRAPH}/${pageId}/messages`, {
       method: "POST",
@@ -444,20 +461,20 @@ async function sendPrivateReply(pageId: string, commentId: string, message: stri
     const results: any = {};
     const text = (message || "").trim();
 
-    if (text) {
-      results.text = await sendOne({ text });
-      if (results.text?.error) return results.text;
-    }
-
     if (imageUrl) {
       results.image = await sendOne({
         attachment: { type: "image", payload: { url: imageUrl, is_reusable: true } },
       });
-      if (results.image?.error) {
+      if (results.image?.error) return results.image;
+    }
+
+    if (text) {
+      results.text = await sendOne({ text });
+      if (results.text?.error) {
         return {
-          ...results.image,
-          partial: text ? "text_sent_image_failed" : undefined,
-          text_result: results.text,
+          ...results.text,
+          partial: imageUrl ? "image_sent_text_failed" : undefined,
+          image_result: results.image,
         };
       }
     }
