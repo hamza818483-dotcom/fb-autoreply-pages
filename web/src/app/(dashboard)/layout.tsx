@@ -3,7 +3,7 @@ export const runtime = "edge";
 
 import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { ArrowLeft, Download, LayoutDashboard, Menu, MessageCircle, MessageSquareText, ShieldCheck, Sparkles, Video, X } from "lucide-react";
+import { ArrowLeft, Download, LayoutDashboard, Menu, MessageCircle, MessageSquareText, ShieldCheck, Sparkles, Trophy, Video, X } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { PagesProvider } from "@/components/providers/pages-provider";
 import { createClient } from "@/lib/supabase";
@@ -74,6 +74,9 @@ function Topbar() {
             </button>
             <button type="button" onClick={() => { setMenuOpen(false); router.push("/export"); }} className="w-full flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium hover:bg-muted">
               <Download size={17} /> Comment Collector
+            </button>
+            <button type="button" onClick={() => { setMenuOpen(false); router.push("/random-winner"); }} className="w-full flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium hover:bg-muted">
+              <Trophy size={17} /> Random Winner
             </button>
             <div className="my-2 border-t border-border" />
             <button

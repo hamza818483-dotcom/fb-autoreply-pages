@@ -1,7 +1,8 @@
 "use client";
 export const runtime = "edge";
 import * as React from "react";
-import { Download, FileDown } from "lucide-react";
+import { Download, FileDown, Trophy } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase";
 import { usePages } from "@/components/providers/pages-provider";
 import { FeatureHeader } from "@/components/feature-header";
@@ -10,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 export default function ExportPage() {
+  const router = useRouter();
   const sb = React.useMemo(() => createClient(), []);
   const { currentPageId, isExpired } = usePages();
   const [postUrl, setPostUrl] = React.useState("");
@@ -47,6 +49,21 @@ export default function ExportPage() {
     }
   }
 
+  // Hand the collected CSV straight to Random Winner (same Automation
+  // dashboard) — no download/re-upload round-trip.
+  function goRandomWinner() {
+    if (!csvRef.current) return;
+    try {
+      sessionStorage.setItem(
+        "atlas:random-winner-csv",
+        JSON.stringify({ csv: csvRef.current.csv, postId: csvRef.current.postId })
+      );
+    } catch {
+      // sessionStorage unavailable: Random Winner still offers CSV upload.
+    }
+    router.push("/random-winner");
+  }
+
   function download() {
     if (!csvRef.current) return;
     const blob = new Blob([csvRef.current.csv], { type: "text/csv;charset=utf-8;" });
@@ -77,7 +94,10 @@ export default function ExportPage() {
               <div className="bg-muted rounded-xl p-3 text-center"><div className="font-bold text-lg">{stats.withId}</div><div className="text-[11px] text-muted-foreground">Facebook IDs Found</div></div>
               <div className="bg-muted rounded-xl p-3 text-center col-span-2"><div className="font-bold text-sm">{stats.top}</div><div className="text-[11px] text-muted-foreground">Top Commenter</div></div>
             </div>
-            <Button variant="secondary" onClick={download}><FileDown size={16} /> Download CSV</Button>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <Button onClick={goRandomWinner}><Trophy size={16} /> Random Winner</Button>
+              <Button variant="secondary" onClick={download}><FileDown size={16} /> Download CSV</Button>
+            </div>
           </div>
         )}
       </Card>
