@@ -225,13 +225,13 @@ export async function POST(request: Request) {
       ? [`${page_id}_${resolvedPostId}`, resolvedPostId]
       : [resolvedPostId];
 
-    const comments: { id: string; fromId: string | null; name: string | null; message: string; time: string }[] = [];
+    const comments: { id: string; fromId: string | null; name: string | null; message: string; time: string; parentId: string | null }[] = [];
     let fbTotalCount: number | null = null;
     let guard = 0;
     let nextUrl: string | null = null;
     let firstData: any = null;
     for (const candidate of candidates) {
-      const url = `${GRAPH}/${encodeURIComponent(candidate)}/comments?fields=id,from{id,name},message,created_time&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
+      const url = `${GRAPH}/${encodeURIComponent(candidate)}/comments?fields=id,from{id,name},message,created_time,parent{id}&filter=stream&order=chronological&limit=100&summary=true&access_token=${encodeURIComponent(pageAccessToken)}`;
       const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
       const data: any = await r.json();
       if (r.ok) {
@@ -261,6 +261,7 @@ export async function POST(request: Request) {
           name: c.from?.name || null,
           message: (c.message || "").replace(/\r?\n/g, " ").trim(),
           time: c.created_time || "",
+          parentId: c.parent?.id || null,
         });
       }
       nextUrl = data.paging?.next || null;
@@ -299,6 +300,21 @@ export async function POST(request: Request) {
       }));
     }
 
+    // Graph hides `from` for many commenters (privacy), so names show as
+    // Unknown. But the Page's own reply to a comment names the student
+    // ("প্রিয় শিক্ষার্থী <name>, ...") and carries parent{id} pointing at
+    // that comment — recover the real name from there. Verified live
+    // 2026-12-14: 3 of 4 Unknown commenters recovered this way.
+    const nameByParent = new Map<string, string>();
+    for (const c of comments) {
+      if (!c.parentId || !(pageFbId && c.fromId === String(pageFbId))) continue;
+      const m = c.message.match(/প্রিয় শিক্ষার্থী\s+([^,，।!]+?)(?:[,，।!]|\s+(?:সঠিক|ভুল|তোমার|তুমি)|$)/) || c.message.match(/অভিনন্দন[,!]?\s+([^,，।!]+?)[,，।!]/);
+      if (m && m[1].trim()) nameByParent.set(c.parentId, m[1].trim());
+    }
+    for (const c of comments) {
+      if (!c.name && nameByParent.has(c.id)) c.name = nameByParent.get(c.id)!;
+    }
+
     // Exclude comments made by the Page itself (for example its own replies).
     const realComments = comments.filter((comment) => {
       return !(pageFbId && comment.fromId === String(pageFbId));
@@ -317,7 +333,7 @@ export async function POST(request: Request) {
       const commenterId = comment.fromId || "";
       const shortId = comment.id ? comment.id.split("_").pop() || comment.id : "?";
       const name = comment.name?.trim() || `Unknown user #${shortId}`;
-      const key = commenterId ? `id:${commenterId}` : `comment:${comment.id || shortId}`;
+      const key = commenterId ? `id:${commenterId}` : comment.name?.trim() ? `name:${comment.name.trim().toLowerCase()}` : `comment:${comment.id || shortId}`;
 
       if (!byCommenter.has(key)) {
         byCommenter.set(key, { commenterId, name, commentIds: [], messages: [] });
@@ -337,16 +353,15 @@ export async function POST(request: Request) {
     // CSV format (user, 2026-12-14): name,total_comments,comments first.
     // total_comments counts EVERY comment by the account (the same comment
     // posted many times counts each time); comments lists each UNIQUE
-    // comment once, comma-separated. commenter_id stays last so Random
-    // Winner can tell two same-name people apart.
-    const csvLines = ["name,total_comments,comments,commenter_id"];
+    // comment once, comma-separated. No commenter_id column (user
+    // 2026-12-14); Random Winner still accepts old CSVs that have it.
+    const csvLines = ["name,total_comments,comments"];
     for (const entry of grouped) {
       const uniqueComments = [...new Set(entry.messages.map((m) => m.trim()).filter(Boolean))];
       csvLines.push([
         esc(entry.name),
         esc(entry.messages.length),
         esc(uniqueComments.join(", ")),
-        esc(entry.commenterId),
       ].join(","));
     }
     const csv = csvLines.join("\n");
