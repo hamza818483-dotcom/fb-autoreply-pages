@@ -106,84 +106,129 @@ export async function POST(request: Request) {
     return json({ error: true, message: "All configured ReditApi keys/providers failed or exhausted quota." }, 502, "RAPIDAPI", lastQuota);
   }
 
-  const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
-  const apiKey = process.env.SELF_API_KEY;
-  if (!backend || !apiKey) return json({ error: true, message: "Video Saver backend is not configured yet." }, 503);
+  const host = source.hostname.toLowerCase().replace(/^www\./, "");
+  const isYouTube = host.includes("youtube") || host === "youtu.be";
+  const isFacebook = host.includes("facebook") || host === "fb.watch";
 
+  if (isYouTube) return handleYouTube(source.toString());
+  if (isFacebook) return handleFacebook(source.toString());
+
+  return json({ error: true, message: "This platform is not supported in Own mode yet." }, 400);
+}
+
+/* ----------------------------------------------------------------------
+ * YouTube — resolves via the same external resolver pattern Nayan
+ * Downloader's APK uses (ytdownloader.tech: resolve → file/mp3 by token).
+ * ------------------------------------------------------------------- */
+async function handleYouTube(videoUrl: string) {
   try {
-    const endpoint = new URL("/extract", backend);
-    endpoint.searchParams.set("url", source.toString());
-    const upstream = await fetch(endpoint.toString(), {
-      headers: { "x-api-key": apiKey, "Accept": "application/json" },
-      signal: AbortSignal.timeout(110000),
+    const resolveRes = await fetch("https://ytdownloader.tech/api/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: videoUrl }),
+      signal: AbortSignal.timeout(60000),
     });
-    const data = await upstream.json().catch(() => ({})) as Record<string, unknown>;
-    if (!upstream.ok) {
-      const detail = data.detail;
-      if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-        const detailRecord = detail as Record<string, unknown>;
-        return json({
-          error: true,
-          message: typeof detailRecord.message === "string" ? detailRecord.message : "Video extraction failed.",
-          diagnostic: {
-            code: typeof detailRecord.code === "string" ? detailRecord.code : "UPSTREAM_ERROR",
-            stage: typeof detailRecord.stage === "string" ? detailRecord.stage : "Render backend",
-            cause: typeof detailRecord.cause === "string" ? detailRecord.cause : "No additional cause was provided.",
-            hint: typeof detailRecord.hint === "string" ? detailRecord.hint : "Retry the request.",
-            upstreamStatus: upstream.status,
-          },
-        }, upstream.status);
-      }
-      return json({
-        error: true,
-        message: typeof detail === "string" ? detail : "Video extraction failed. Please retry.",
-        diagnostic: { code: "UPSTREAM_ERROR", stage: "Render backend", cause: "Backend returned an error without diagnostic details.", upstreamStatus: upstream.status },
-      }, upstream.status);
+    const raw = await resolveRes.text();
+    let data: Record<string, unknown>;
+    try { data = JSON.parse(raw); } catch {
+      return json({ error: true, message: "YouTube resolver returned an invalid response." }, 502);
+    }
+    if (!resolveRes.ok) {
+      return json({ error: true, message: typeof data.message === "string" ? data.message : "YouTube resolve failed." }, resolveRes.status);
     }
 
-    const medias = Array.isArray(data.medias) ? data.medias as Array<Record<string, unknown>> : [];
-    const host = source.hostname.toLowerCase().replace(/^www\\./, "");
-    const platform = host.includes("youtube") || host === "youtu.be" ? "YouTube"
-      : host.includes("facebook") || host === "fb.watch" ? "Facebook"
-      : host.includes("instagram") ? "Instagram"
-      : host.includes("tiktok") ? "TikTok"
-      : host === "x.com" || host.includes("twitter.com") ? "X"
-      : host === "pin.it" || host.includes("pinterest") ? "Pinterest" : "Social media";
-    // YouTube downloads are intentionally routed to official creator exports.
-    // Data/API keys provide metadata/search, not downloadable media files.
-    const downloadSupported = platform !== "YouTube";
+    const formats = Array.isArray(data.formats) ? data.formats as Array<Record<string, unknown>> : [];
+    const token = typeof data.token === "string" ? data.token : undefined;
+
+    const medias = formats.map((f) => ({
+      url: typeof f.url === "string" ? f.url : (token ? `https://ytdownloader.tech/api/file?token=${token}` : ""),
+      quality: typeof f.quality === "string" ? f.quality : (typeof f.qualityLabel === "string" ? f.qualityLabel : "Standard"),
+      extension: typeof f.container === "string" ? f.container : "mp4",
+      type: "video",
+      data_size: typeof f.contentLength === "number" ? f.contentLength : undefined,
+    })).filter((m) => m.url);
+
+    if (token) {
+      medias.push({
+        url: `https://ytdownloader.tech/api/mp3?token=${token}`,
+        quality: "MP3 Audio",
+        extension: "mp3",
+        type: "audio",
+        data_size: undefined,
+      });
+    }
+
     return json({
       error: false,
       provider: "SELF_HOSTED",
-      platform,
-      download_supported: downloadSupported,
-      notice: downloadSupported ? undefined : "For your own YouTube videos, download the original file using YouTube Studio or Google Takeout. YouTube Data API keys do not grant video-download access.",
+      platform: "YouTube",
+      download_supported: true,
       title: typeof data.title === "string" ? data.title : "Video Found",
       author: typeof data.author === "string" ? data.author : undefined,
       thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : undefined,
       duration: typeof data.duration === "number" ? data.duration : undefined,
-      source: typeof data.platform === "string" ? data.platform : undefined,
-      medias: medias.map((media) => ({
-        url: media.url,
-        quality: media.quality || media.resolution || "Standard",
-        extension: media.ext || "mp4",
-        type: media.vcodec && media.vcodec !== "none" ? "video" : "audio",
-        data_size: media.filesize,
-        format_id: media.format_id,
-      })),
+      medias,
     });
   } catch (error) {
     const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-    const cause = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "Unknown network error";
     return json({
       error: true,
-      message: timedOut ? "The video service took too long to respond." : "Could not connect to the video service.",
-      diagnostic: {
-        code: timedOut ? "RENDER_REQUEST_TIMEOUT" : "RENDER_CONNECTION_FAILED",
-        stage: "Cloudflare → Render connection",
-        cause,
-        hint: timedOut ? "Render may be waking up or the source extraction exceeded the 110-second limit." : "Check Render service status, RENDER_API_URL, and Cloudflare-to-Render connectivity.",
+      message: timedOut ? "YouTube resolver timed out." : "Could not connect to the YouTube resolver.",
+    }, 502);
+  }
+}
+
+/* ----------------------------------------------------------------------
+ * Facebook — scrapes the public mobile video page for the embedded
+ * playable mp4 URLs, same technique Nayan Downloader's APK uses
+ * (browser_native_hd_url / browser_native_sd_url or hd_src / sd_src).
+ * ------------------------------------------------------------------- */
+async function handleFacebook(videoUrl: string) {
+  try {
+    const mobileUrl = videoUrl.replace("www.facebook.com", "m.facebook.com").replace("fb.watch", "m.facebook.com");
+    const pageRes = await fetch(mobileUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0 Mobile Safari/537.36",
       },
+      signal: AbortSignal.timeout(60000),
+      redirect: "follow",
+    });
+    const html = await pageRes.text();
+
+    const extract = (pattern: RegExp) => {
+      const m = html.match(pattern);
+      return m ? m[1].replace(/\\\//g, "/").replace(/&amp;/g, "&") : null;
+    };
+
+    const hd = extract(/"browser_native_hd_url":"([^"]+)"/) || extract(/hd_src:"([^"]+)"/);
+    const sd = extract(/"browser_native_sd_url":"([^"]+)"/) || extract(/sd_src:"([^"]+)"/);
+
+    if (!hd && !sd) {
+      return json({
+        error: true,
+        message: "Could not extract this Facebook video — the link may be private, a Reel, or Facebook changed its page structure.",
+      }, 422);
+    }
+
+    const titleMatch = html.match(/<title>(.*?)<\/title>/);
+    const medias = [
+      hd ? { url: hd, quality: "HD", extension: "mp4", type: "video" as const, data_size: undefined } : null,
+      sd ? { url: sd, quality: "SD", extension: "mp4", type: "video" as const, data_size: undefined } : null,
+    ].filter(Boolean);
+
+    return json({
+      error: false,
+      provider: "SELF_HOSTED",
+      platform: "Facebook",
+      download_supported: true,
+      title: titleMatch ? titleMatch[1] : "Video Found",
+      medias,
+    });
+  } catch (error) {
+    const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    return json({
+      error: true,
+      message: timedOut ? "Facebook page fetch timed out." : "Could not fetch the Facebook video page.",
     }, 502);
   }
 }

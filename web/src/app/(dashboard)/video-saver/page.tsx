@@ -102,8 +102,8 @@ function isValidUrl(url: string) {
 }
 
 const PLATFORM_META: Record<Platform, { label: string; icon: React.ElementType; supported: boolean }> = {
-  facebook: { label: "Facebook", icon: Share2, supported: false },
-  youtube: { label: "YouTube", icon: PlayCircle, supported: false },
+  facebook: { label: "Facebook", icon: Share2, supported: true },
+  youtube: { label: "YouTube", icon: PlayCircle, supported: true },
   instagram: { label: "Instagram", icon: Camera, supported: false },
   tiktok: { label: "TikTok", icon: Music2, supported: false },
   direct: { label: "Direct Video File", icon: FileVideo, supported: true },
@@ -293,7 +293,7 @@ async function forceDownload(url: string, filename: string) {
 
 function SaverTab() {
   const [url, setUrl] = React.useState("");
-  const [mode, setMode] = React.useState<"rapidapi" | "own">("rapidapi");
+  const [mode, setMode] = React.useState<"rapidapi" | "own">("own");
   const [loading, setLoading] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState("");
   const [result, setResult] = React.useState<DownloaderResult | null>(null);
