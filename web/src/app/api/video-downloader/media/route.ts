@@ -38,11 +38,41 @@ export async function OPTIONS(request: Request) {
   return new Response(null, { status: 204, headers: { ...corsHeaders(request), "Access-Control-Max-Age": "86400" } });
 }
 
-export async function GET(request: Request) {
-  const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
-  const apiKey = process.env.SELF_API_KEY;
-  if (!backend || !apiKey) return error(request, "Video Saver backend is not configured yet.", 503);
+async function resolveYouTubeMedia(videoUrl: string): Promise<{ url: string; ext: string } | null> {
+  const resolveRes = await fetch("https://ytdownloader.tech/api/resolve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: videoUrl }),
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!resolveRes.ok) return null;
+  const data = await resolveRes.json().catch(() => null) as { formats?: Array<{ url?: string; container?: string }>; token?: string } | null;
+  if (!data) return null;
+  const best = (data.formats || []).find((f) => f.url);
+  if (best?.url) return { url: best.url, ext: best.container || "mp4" };
+  if (data.token) return { url: `https://ytdownloader.tech/api/file?token=${data.token}`, ext: "mp4" };
+  return null;
+}
 
+async function resolveFacebookMedia(videoUrl: string): Promise<{ url: string; ext: string } | null> {
+  const mobileUrl = videoUrl.replace("www.facebook.com", "m.facebook.com").replace("fb.watch", "m.facebook.com");
+  const pageRes = await fetch(mobileUrl, {
+    headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0 Mobile Safari/537.36" },
+    signal: AbortSignal.timeout(60000),
+    redirect: "follow",
+  });
+  const html = await pageRes.text();
+  const extract = (pattern: RegExp) => {
+    const m = html.match(pattern);
+    return m ? m[1].replace(/\\\//g, "/").replace(/&amp;/g, "&") : null;
+  };
+  const hd = extract(/"browser_native_hd_url":"([^"]+)"/) || extract(/hd_src:"([^"]+)"/);
+  const sd = extract(/"browser_native_sd_url":"([^"]+)"/) || extract(/sd_src:"([^"]+)"/);
+  const picked = hd || sd;
+  return picked ? { url: picked, ext: "mp4" } : null;
+}
+
+export async function GET(request: Request) {
   const sourceValue = new URL(request.url).searchParams.get("url");
   if (!sourceValue || sourceValue.length > 4096) return error(request, "Please provide a video URL.");
   let source: URL;
@@ -51,34 +81,16 @@ export async function GET(request: Request) {
     return error(request, "This video platform is not supported.");
   }
 
-  try {
-    const endpoint = new URL("/extract", backend);
-    endpoint.searchParams.set("url", source.toString());
-    const lookup = await fetch(endpoint.toString(), {
-      headers: { "x-api-key": apiKey, "Accept": "application/json" },
-      signal: AbortSignal.timeout(110000),
-    });
-    const data = await lookup.json().catch(() => ({})) as {
-      detail?: string | { message?: string; code?: string; cause?: string; hint?: string };
-      medias?: Array<{ url?: string; format_id?: string; vcodec?: string; ext?: string }>;
-    };
-    if (!lookup.ok) {
-      const detail = data.detail;
-      const message = typeof detail === "string" ? detail
-        : detail && typeof detail.message === "string" ? detail.message
-        : "Could not resolve this video.";
-      const diagnostic = detail && typeof detail === "object"
-        ? [detail.code, detail.cause, detail.hint].filter(Boolean).join(" — ")
-        : "";
-      return error(request, diagnostic ? `${message} ${diagnostic}` : message, lookup.status);
-    }
+  const host = source.hostname.toLowerCase().replace(/^www\./, "");
+  const isYouTube = host.includes("youtube") || host === "youtu.be";
+  const isFacebook = host.includes("facebook") || host === "fb.watch";
+  if (!isYouTube && !isFacebook) return error(request, "This platform is not supported in Own mode yet.");
 
-    const formatId = new URL(request.url).searchParams.get("format_id");
-    if (formatId && !/^[A-Za-z0-9._+-]{1,80}$/.test(formatId)) return error(request, "The selected format is invalid.");
-    const selected = formatId
-      ? (data.medias || []).find((item) => item.url && item.format_id === formatId)
-      : (data.medias || []).find((item) => item.url && item.vcodec && item.vcodec !== "none");
-    if (!selected?.url) return error(request, "The selected download format is no longer available. Fetch the link again.", 404);
+  try {
+    const selected = isYouTube
+      ? await resolveYouTubeMedia(source.toString())
+      : await resolveFacebookMedia(source.toString());
+    if (!selected) return error(request, "The selected download format is no longer available. Fetch the link again.", 404);
 
     const range = request.headers.get("Range");
     const upstreamHeaders = new Headers();
