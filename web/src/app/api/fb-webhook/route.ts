@@ -98,6 +98,23 @@ async function handleFbEvent(bodyText: string) {
 
           const dlog = await Debug.start(webhookPageId, `Comment: "${message}"\nID: ${commentId}`);
 
+          // Banned keyword check FIRST (before react/reply): instant delete,
+          // 2nd offence blocks the user from the Page. MCQ answer comments
+          // are unaffected unless they contain a banned keyword.
+          const bannedHit = await matchBannedKeyword(message, webhookPageId);
+          if (bannedHit) {
+            await handleBannedComment({
+              pageId: webhookPageId,
+              commentId,
+              userId: fromId || null,
+              userName: (value.from && value.from.name) || null,
+              keyword: bannedHit,
+              pageAccessToken: pageConfig.page_access_token,
+              dlog,
+            });
+            continue;
+          }
+
           const reactResult = await reactToComment(commentId, pageConfig.page_access_token, dlog);
           if (!reactResult || reactResult.error) {
             await dlog.add(`❌ React FAILED\n${JSON.stringify(reactResult)}`);
@@ -305,6 +322,151 @@ function fuzzyContains(message: string, keyword: string): boolean {
     if (editDistance(w, keyword) <= maxDist) return true;
   }
   return false;
+}
+
+async function matchBannedKeyword(message: string, pageId: string): Promise<string | null> {
+  try {
+    const r = await fetch(`${SB_URL}/rest/v1/banned_keywords?page_id=eq.${encodeURIComponent(pageId)}&select=keywords`, {
+      headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    const rows: any = await r.json();
+    if (!r.ok || !Array.isArray(rows) || rows.length === 0) return null;
+    const keywords = String(rows[0].keywords || "")
+      .split(",")
+      .map((k: string) => k.trim().toLowerCase())
+      .filter(Boolean);
+    return keywords.find((kw: string) => message.includes(kw)) || null;
+  } catch (e: any) {
+    console.error("[fb-webhook] banned keyword lookup failed:", e.message);
+    return null;
+  }
+}
+
+async function handleBannedComment(opts: {
+  pageId: string;
+  commentId: string;
+  userId: string | null;
+  userName: string | null;
+  keyword: string;
+  pageAccessToken: string;
+  dlog: { add: (line: string) => Promise<void> };
+}) {
+  const token = opts.pageAccessToken || process.env.PAGE_ACCESS_TOKEN;
+  // 1) Instant delete
+  let deleted = false;
+  let deleteDetail = "";
+  try {
+    const res = await fetch(`${GRAPH}/${opts.commentId}?access_token=${encodeURIComponent(token || "")}`, {
+      method: "DELETE",
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    deleted = res.ok && data?.success !== false && !data?.error;
+    deleteDetail = JSON.stringify(data).slice(0, 300);
+  } catch (e: any) {
+    deleteDetail = e.message;
+  }
+  await opts.dlog.add(deleted ? `🚫 Banned keyword "${opts.keyword}" — comment deleted` : `❌ Banned delete FAILED: ${deleteDetail}`);
+
+  // 2) Track offence count per page+user
+  let count = 1;
+  if (opts.userId) {
+    try {
+      const r = await fetch(
+        `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}&select=offence_count,blocked_at`,
+        { headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}` }, signal: AbortSignal.timeout(10000) }
+      );
+      const rows: any = await r.json();
+      const prev = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+      count = (prev?.offence_count || 0) + 1;
+      await fetch(`${SB_URL}/rest/v1/banned_offenders`, {
+        method: "POST",
+        headers: {
+          apikey: dbKey(),
+          Authorization: `Bearer ${dbKey()}`,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates",
+        },
+        body: JSON.stringify({
+          page_id: opts.pageId,
+          user_id: opts.userId,
+          user_name: opts.userName,
+          offence_count: count,
+          last_keyword: opts.keyword,
+          last_comment_id: opts.commentId,
+          blocked_at: prev?.blocked_at || null,
+          updated_at: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (e: any) {
+      console.error("[fb-webhook] offender tracking failed:", e.message);
+    }
+  }
+
+  // 3) 2nd offence: block from Page
+  let action = deleted ? "deleted" : "delete_failed";
+  if (count >= 2 && opts.userId) {
+    try {
+      const res = await fetch(`${GRAPH}/${opts.pageId}/blocked`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user: opts.userId, access_token: token || "" }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data: any = await res.json().catch(() => ({}));
+      if (res.ok && !data?.error) {
+        action = "deleted_and_blocked";
+        await opts.dlog.add(`⛔ 2nd offence — user blocked from Page`);
+        await fetch(
+          `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}`,
+          {
+            method: "PATCH",
+            headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ blocked_at: new Date().toISOString(), block_error: null }),
+            signal: AbortSignal.timeout(10000),
+          }
+        );
+      } else {
+        action = "deleted_block_failed";
+        const err = JSON.stringify(data).slice(0, 300);
+        await opts.dlog.add(`❌ Block FAILED: ${err}`);
+        await fetch(
+          `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}`,
+          {
+            method: "PATCH",
+            headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ block_error: err }),
+            signal: AbortSignal.timeout(10000),
+          }
+        );
+      }
+    } catch (e: any) {
+      action = "deleted_block_failed";
+      await opts.dlog.add(`❌ Block exception: ${e.message}`);
+    }
+  }
+
+  // 4) Log
+  try {
+    await fetch(`${SB_URL}/rest/v1/banned_keyword_log`, {
+      method: "POST",
+      headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        page_id: opts.pageId,
+        user_id: opts.userId,
+        user_name: opts.userName,
+        comment_id: opts.commentId,
+        keyword: opts.keyword,
+        action,
+        detail: `offence_count=${count}`,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (e: any) {
+    console.error("[fb-webhook] banned log failed:", e.message);
+  }
 }
 
 async function matchKeyword(

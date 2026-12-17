@@ -1,6 +1,6 @@
 "use client";
 export const runtime = "edge";
-import { Shield, Video, MessageSquare, Sparkles, Download, Trophy } from "lucide-react";
+import { Shield, Video, MessageSquare, Sparkles, Download, Trophy, Ban } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { usePages } from "@/components/providers/pages-provider";
 import { PageSwitcher } from "@/components/page-switcher";
@@ -34,6 +34,7 @@ export default function HomePage() {
         <FeatureCard href="/ai" title="AI Reply" icon={Sparkles} />
         <FeatureCard href="/export" title="Comment Collector" icon={Download} />
         <FeatureCard href="/random-winner" title="Random Winner" icon={Trophy} />
+        <FeatureCard href="/banned-keywords" title="Banned Keyword" icon={Ban} />
       </div>
 
       <PagesSection />
