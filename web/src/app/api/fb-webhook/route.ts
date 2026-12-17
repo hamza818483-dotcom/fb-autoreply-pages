@@ -101,7 +101,7 @@ async function handleFbEvent(bodyText: string) {
           // Banned keyword check FIRST (before react/reply): instant delete,
           // 2nd offence blocks the user from the Page. MCQ answer comments
           // are unaffected unless they contain a banned keyword.
-          const bannedHit = await matchBannedKeyword(message, webhookPageId);
+          const bannedHit = (await matchBannedKeyword(message, webhookPageId)) || (await matchSpamLink(message, webhookPageId, fromId || null, commentId, (value.from && value.from.name) || null));
           if (bannedHit) {
             await handleBannedComment({
               pageId: webhookPageId,
@@ -374,12 +374,13 @@ async function handleBannedComment(opts: {
   if (opts.userId) {
     try {
       const r = await fetch(
-        `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}&select=offence_count,blocked_at`,
+        `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}&select=offence_count,blocked_at,ban_status`,
         { headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}` }, signal: AbortSignal.timeout(10000) }
       );
       const rows: any = await r.json();
       const prev = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
       count = (prev?.offence_count || 0) + 1;
+      var banStatus = prev?.blocked_at ? "blocked" : count >= 2 ? "pending" : (prev?.ban_status || "none");
       await fetch(`${SB_URL}/rest/v1/banned_offenders`, {
         method: "POST",
         headers: {
@@ -396,6 +397,8 @@ async function handleBannedComment(opts: {
           last_keyword: opts.keyword,
           last_comment_id: opts.commentId,
           blocked_at: prev?.blocked_at || null,
+          ban_status: banStatus,
+          last_reason: opts.keyword,
           updated_at: new Date().toISOString(),
         }),
         signal: AbortSignal.timeout(10000),
@@ -405,47 +408,11 @@ async function handleBannedComment(opts: {
     }
   }
 
-  // 3) 2nd offence: block from Page
+  // 3) 2nd offence: NO auto-block — pending admin confirmation in card
   let action = deleted ? "deleted" : "delete_failed";
   if (count >= 2 && opts.userId) {
-    try {
-      const res = await fetch(`${GRAPH}/${opts.pageId}/blocked`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user: opts.userId, access_token: token || "" }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const data: any = await res.json().catch(() => ({}));
-      if (res.ok && !data?.error) {
-        action = "deleted_and_blocked";
-        await opts.dlog.add(`⛔ 2nd offence — user blocked from Page`);
-        await fetch(
-          `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}`,
-          {
-            method: "PATCH",
-            headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ blocked_at: new Date().toISOString(), block_error: null }),
-            signal: AbortSignal.timeout(10000),
-          }
-        );
-      } else {
-        action = "deleted_block_failed";
-        const err = JSON.stringify(data).slice(0, 300);
-        await opts.dlog.add(`❌ Block FAILED: ${err}`);
-        await fetch(
-          `${SB_URL}/rest/v1/banned_offenders?page_id=eq.${encodeURIComponent(opts.pageId)}&user_id=eq.${encodeURIComponent(opts.userId)}`,
-          {
-            method: "PATCH",
-            headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ block_error: err }),
-            signal: AbortSignal.timeout(10000),
-          }
-        );
-      }
-    } catch (e: any) {
-      action = "deleted_block_failed";
-      await opts.dlog.add(`❌ Block exception: ${e.message}`);
-    }
+    action = deleted ? "deleted_pending_ban" : "delete_failed_pending_ban";
+    await opts.dlog.add(`⏳ ${count} offence — ban pending admin confirm (auto-block off)`);
   }
 
   // 4) Log
@@ -466,6 +433,39 @@ async function handleBannedComment(opts: {
     });
   } catch (e: any) {
     console.error("[fb-webhook] banned log failed:", e.message);
+  }
+}
+
+
+const WHITELIST_LINKS = ["atlascourses.com", "youtube.com/@atlasprep", "facebook.com/atlasmedicalpreparation", "t.me/medialtas", "t.me/atlasquizprobot"];
+const PROMO_WORDS = ["join now","join koro","inbox","whatsapp","telegram channel","earn","income","discount","offer","click here","subscribe","follow koro","free course","ইনবক্স","জয়েন","আয়","অফার","ডিসকাউন্ট"];
+
+async function matchSpamLink(message: string, pageId: string, userId: string | null, commentId: string, userName: string | null): Promise<string | null> {
+  try {
+    const raw = message.match(/(https?:\/\/[^\s]+|www\.[^\s]+|(?:t\.me|wa\.me|bit\.ly|tinyurl\.com|cutt\.ly|rb\.gy|shorturl\.at)\/[^\s]+)/gi) || [];
+    const external = raw.filter((u) => !WHITELIST_LINKS.some((w) => u.toLowerCase().includes(w)));
+    if (external.length === 0) return null;
+    // log every external-link comment (for repeat detection + spam log)
+    await fetch(`${SB_URL}/rest/v1/banned_keyword_log`, {
+      method: "POST",
+      headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ page_id: pageId, user_id: userId, user_name: userName, comment_id: commentId, keyword: "link", action: "link_seen", detail: external.join(" ").slice(0, 300) }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (external.length >= 2) return `spam-link: ${external.length} links`;
+    if (PROMO_WORDS.some((w) => message.includes(w))) return "spam-link: link+promo";
+    if (userId) {
+      const since = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      const r = await fetch(`${SB_URL}/rest/v1/banned_keyword_log?page_id=eq.${encodeURIComponent(pageId)}&user_id=eq.${encodeURIComponent(userId)}&action=eq.link_seen&created_at=gte.${encodeURIComponent(since)}&select=id`, {
+        headers: { apikey: dbKey(), Authorization: `Bearer ${dbKey()}` }, signal: AbortSignal.timeout(10000),
+      });
+      const rows: any = await r.json();
+      if (Array.isArray(rows) && rows.length >= 3) return `spam-link: ${rows.length} link comments in 10min`;
+    }
+    return null; // normal single link stays
+  } catch (e: any) {
+    console.error("[fb-webhook] spam link check failed:", e.message);
+    return null;
   }
 }
 
