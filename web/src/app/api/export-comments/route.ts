@@ -317,9 +317,9 @@ export async function POST(request: Request) {
       const rows: any = await nr.json();
       if (Array.isArray(rows)) {
         const bySuffix = new Map<string, any>();
-        for (const r of rows) bySuffix.set(String(r.comment_id).split("_").pop(), r);
+        for (const r of rows) bySuffix.set(String(r.comment_id).split("_").pop() || "", r);
         for (const c of comments) {
-          const hit = bySuffix.get(String(c.id).split("_").pop());
+          const hit = bySuffix.get(String(c.id).split("_").pop() || "");
           if (hit?.from_name && !c.name) c.name = String(hit.from_name);
           if (hit?.from_id && !c.fromId) c.fromId = String(hit.from_id);
         }
