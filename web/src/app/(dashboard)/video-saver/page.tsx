@@ -242,7 +242,11 @@ export default function VideoSaverPage() {
         </button>
       </div>
 
-      {tab === "saver" ? <SaverTab /> : tab === "downloads" ? <DownloadsTab /> : <CutterTab />}
+      {/* Keep every tab mounted so switching tabs never stops a download,
+          fetch or clip job running in another tab. */}
+      <div className={tab === "saver" ? "" : "hidden"}><SaverTab /></div>
+      <div className={tab === "downloads" ? "" : "hidden"}><DownloadsTab /></div>
+      <div className={tab === "cutter" ? "" : "hidden"}><CutterTab /></div>
     </div>
   );
 }
