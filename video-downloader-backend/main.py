@@ -33,6 +33,9 @@ ALLOWED_DOMAINS = {
     "tiktok.com",
     "twitter.com", "x.com",
     "pinterest.com", "pin.it",
+    "terabox.com", "1024terabox.com", "1024tera.com", "teraboxapp.com",
+    "threads.net", "threads.com",
+    "likee.video", "likee.com",
 }
 
 
@@ -58,25 +61,28 @@ def validate_source(raw_url: str) -> str:
 
 
 def extract_video_info(source_url: str):
-    """Public entry point. Facebook is handled by our own public-page
-    scraper (facebook_scraper.py) since no reliable third-party resolver
-    host exists for it. Every other platform uses the Nayan-style
-    external-resolver architecture: detect the platform from the URL and
-    call the matching third-party resolver configured in remote_config
-    ("resolvers.<platform>.base_url"), with retry. If no resolver is
-    configured for that platform, this raises a clear, actionable error
-    rather than silently failing."""
+    """APK-exact routing (see external_resolver.py):
+
+    TikTok /tikdown, YouTube POST resolve, TeraBox /nayan/iterav3, and
+    Facebook/Instagram/everything else through the generic /alldown
+    High/Low resolver.  Facebook additionally falls back to our own
+    public-page scraper (facebook_scraper.py) when the APK-style resolver
+    gives no link, so a resolver outage does not break FB downloads.
+    """
     platform = external_resolver.detect_platform(source_url)
-    if platform == "facebook":
-        try:
-            return facebook_scraper.resolve_facebook_video(source_url)
-        except facebook_scraper.FacebookScrapeError as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
     try:
         return external_resolver.resolve_with_retry(source_url)
     except external_resolver.ResolverNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except external_resolver.ResolverError as exc:
+        if platform == "facebook":
+            try:
+                return facebook_scraper.resolve_facebook_video(source_url)
+            except facebook_scraper.FacebookScrapeError as scrape_exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Facebook resolver and scraper both failed: {exc} / {scrape_exc}",
+                )
         raise HTTPException(status_code=502, detail=f"The external resolver could not process this link: {exc}")
 
 
@@ -90,8 +96,8 @@ def health():
     return {
         "ok": True,
         "service": "video-extractor",
-        "release": "2026-12-18-resolver-only",
-        "extraction_method": "external_resolver",
+        "release": "2026-12-18-nayan-apk-system",
+        "extraction_method": "nayan_apk_resolver",
         "remote_config": remote_config.get_status(),
     }
 

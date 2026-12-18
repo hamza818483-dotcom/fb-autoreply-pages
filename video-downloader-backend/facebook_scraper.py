@@ -51,8 +51,14 @@ _SD_PATTERNS = [
     r'sd_src_no_ratelimit\s*:\s*"([^"]+)"',
 ]
 _TITLE_PATTERNS = [
+    r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"',
     r'<title[^>]*>([^<]+)</title>',
     r'"name":"((?:[^"\\]|\\.)*?)","type_name"',
+]
+_THUMBNAIL_PATTERNS = [
+    r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"',
+    r'"thumbnail_url":"([^"]+)"',
+    r'"preferred_thumbnail"[^}]*"uri":"([^"]+)"',
 ]
 
 
@@ -62,6 +68,15 @@ class FacebookScrapeError(RuntimeError):
 
 def _to_mbasic(source_url: str) -> str:
     parsed = urlparse(source_url)
+    if (parsed.hostname or "").lower() == "fb.watch":
+        # fb.watch/<code> only works after following the redirect to the
+        # canonical facebook.com URL; mbasic.facebook.com/<code> does not.
+        req = urllib.request.Request(source_url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                parsed = urlparse(resp.geturl())
+        except (HTTPError, URLError) as exc:
+            raise FacebookScrapeError(f"Could not resolve fb.watch link: {exc}") from exc
     # Normalize any facebook.com/fb.watch host to mbasic.facebook.com, which
     # serves plain HTML with the video URLs inline (no JS execution needed).
     path = parsed.path or "/"
@@ -159,12 +174,14 @@ def resolve_facebook_video(source_url: str) -> dict:
             "source": "facebook_scraper",
         })
 
+    thumbnail = _first_match(_THUMBNAIL_PATTERNS, html_text)
     return {
-        "title": title[:300],
+        "title": html.unescape(title)[:300],
         "author": None,
-        "thumbnail": None,
+        "thumbnail": thumbnail,
         "duration": None,
         "platform": "Facebook",
+        "images": [thumbnail] if thumbnail else [],
         "medias": medias,
         "resolved_via": "facebook_scraper",
     }

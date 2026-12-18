@@ -13,36 +13,42 @@
     "instagram": true,
     "tiktok": true,
     "twitter": true,
-    "pinterest": true
+    "pinterest": true,
+    "terabox": true,
+    "threads": true,
+    "likee": true
   },
   "extra_allowed_domains": [],
+  "api": {
+    "vpsUrl": ""
+  },
   "resolvers": {
+    "generic": {
+      "base_url": "https://nayan-video-downloader.vercel.app",
+      "resolve_path": "/alldown"
+    },
+    "facebook": {
+      "base_url": "https://nayan-video-downloader.vercel.app",
+      "resolve_path": "/alldown"
+    },
+    "instagram": {
+      "base_url": "https://nayan-video-downloader.vercel.app",
+      "resolve_path": "/alldown"
+    },
+    "tiktok": {
+      "base_url": "https://nayan-video-downloader.vercel.app",
+      "resolve_path": "/tikdown"
+    },
+    "terabox": {
+      "base_url": "https://nayan-video-downloader.vercel.app",
+      "resolve_path": "/nayan/iterav3"
+    },
     "youtube": {
       "base_url": "https://ytdownloader.tech",
       "resolve_path": "/api/resolve",
       "file_path": "/api/file",
       "mp3_path": "/api/mp3"
-    },
-    "tiktok": {
-      "base_url": "",
-      "resolve_path": "/api/resolve",
-      "file_path": "/api/file"
-    },
-    "facebook": {
-      "base_url": "",
-      "resolve_path": "/api/resolve",
-      "file_path": "/api/file"
-    },
-    "instagram": {
-      "base_url": "",
-      "resolve_path": "/api/resolve",
-      "file_path": "/api/file"
-    },
-    "terabox": {
-      "base_url": "",
-      "resolve_path": "/api/resolve",
-      "file_path": "/api/file"
     }
   },
-  "updated_at": "2026-12-18-01"
+  "updated_at": "2026-12-18-nayan-apk-system"
 }

@@ -82,7 +82,7 @@ async function saveVideoFromBlob(blob: Blob, fileName: string) {
   return true;
 }
 
-type Platform = "facebook" | "youtube" | "instagram" | "tiktok" | "direct" | "unknown";
+type Platform = "facebook" | "youtube" | "instagram" | "tiktok" | "terabox" | "threads" | "likee" | "direct" | "unknown";
 
 function detectPlatform(url: string): Platform {
   const u = url.trim().toLowerCase();
@@ -92,6 +92,9 @@ function detectPlatform(url: string): Platform {
   if (/(youtube\.com|youtu\.be)/.test(u)) return "youtube";
   if (/instagram\.com/.test(u)) return "instagram";
   if (/tiktok\.com/.test(u)) return "tiktok";
+  if (/(terabox\.com|1024terabox\.com|teraboxapp\.com)/.test(u)) return "terabox";
+  if (/threads\.(net|com)/.test(u)) return "threads";
+  if (/likee\.(video|com)/.test(u)) return "likee";
   return "unknown";
 }
 
@@ -105,10 +108,13 @@ function isValidUrl(url: string) {
 }
 
 const PLATFORM_META: Record<Platform, { label: string; icon: React.ElementType; supported: boolean }> = {
-  facebook: { label: "Facebook", icon: Share2, supported: false },
-  youtube: { label: "YouTube", icon: PlayCircle, supported: false },
-  instagram: { label: "Instagram", icon: Camera, supported: false },
-  tiktok: { label: "TikTok", icon: Music2, supported: false },
+  facebook: { label: "Facebook", icon: Share2, supported: true },
+  youtube: { label: "YouTube", icon: PlayCircle, supported: true },
+  instagram: { label: "Instagram", icon: Camera, supported: true },
+  tiktok: { label: "TikTok", icon: Music2, supported: true },
+  terabox: { label: "TeraBox", icon: FileVideo, supported: true },
+  threads: { label: "Threads", icon: Share2, supported: true },
+  likee: { label: "Likee", icon: Music2, supported: true },
   direct: { label: "Direct Video File", icon: FileVideo, supported: true },
   unknown: { label: "অজানা লিংক", icon: Link2, supported: false },
 };
@@ -247,7 +253,9 @@ type DownloaderMedia = {
 };
 
 type DownloaderResult = {
-  provider?: "RAPIDAPI" | "SELF_HOSTED";
+  provider?: "RAPIDAPI" | "SELF_HOSTED" | "NAYAN";
+  duration?: number;
+  images?: string[];
   download_supported?: boolean;
   notice?: string;
   title?: string;
@@ -344,7 +352,7 @@ type ManagedDownload = {
 
 function SaverTab() {
   const [url, setUrl] = React.useState("");
-  const [mode, setMode] = React.useState<"rapidapi" | "own">("rapidapi");
+  const [mode, setMode] = React.useState<"rapidapi" | "own">("own");
   const [loading, setLoading] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState("");
   const [result, setResult] = React.useState<DownloaderResult | null>(null);
@@ -541,7 +549,7 @@ function SaverTab() {
         <CardHeader className="w-full min-w-0 max-w-full overflow-hidden">
           <CardTitle className="w-full min-w-0 max-w-full break-words">All-in-One Video Downloader</CardTitle>
           <CardDescription className="min-w-0 break-words">
-            Facebook, YouTube, Instagram, TikTok সহ supported public video link পেস্ট করে ভিডিও ডাউনলোড করুন।
+            Facebook, YouTube, Instagram, TikTok, TeraBox সহ supported public video link পেস্ট করুন — APK-র মতো High/Low, YouTube quality/MP3 অপশন পাবেন।
           </CardDescription>
         </CardHeader>
         <CardContent className="w-full min-w-0 max-w-full space-y-3">
@@ -554,8 +562,8 @@ function SaverTab() {
               disabled={loading}
               className="w-full h-10 rounded-lg border border-border bg-background px-3 text-[13px] font-semibold"
             >
+              <option value="own">Nayan System (APK moto — FB / YT / TikTok / TeraBox)</option>
               <option value="rapidapi">ReditApi (RapidAPI)</option>
-              <option value="own">Own (Render + yt-dlp)</option>
             </select>
           </div>
           <div className="flex w-full min-w-0 max-w-full gap-2">
@@ -611,6 +619,28 @@ function SaverTab() {
                 alt="Thumbnail"
                 className="block w-full max-w-full rounded-xl border border-border max-h-[260px] object-cover"
               />
+            )}
+
+            {result.images && result.images.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-[13px] font-semibold">Images ({result.images.length})</div>
+                <div className="grid grid-cols-3 gap-2">
+                  {result.images.map((img, i) => (
+                    <div key={i} className="space-y-1">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={img} alt={`Image ${i + 1}`} className="block w-full rounded-lg border border-border aspect-square object-cover" />
+                      <Button type="button" size="sm" variant="secondary" className="w-full"
+                        onClick={() => forceDownload(img, `${result.title || "image"}_img${i + 1}.jpg`)}>
+                        <Download size={14} /> {i + 1}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+                <Button type="button" size="sm" className="w-full"
+                  onClick={() => result.images?.forEach((img, i) => void forceDownload(img, `${result.title || "image"}_img${i + 1}.jpg`))}>
+                  <Download size={14} /> Download Selected ({result.images.length})
+                </Button>
+              </div>
             )}
 
             {ytId && (

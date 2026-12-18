@@ -49,7 +49,14 @@ DEFAULT_CONFIG = {
         "tiktok": True,
         "twitter": True,
         "pinterest": True,
+        "terabox": True,
+        "threads": True,
+        "likee": True,
     },
+    # APK remote-config shape: api.vpsUrl is tried before the built-in
+    # Vercel base. HTTPS only here -- the APK's cleartext IP exception and
+    # device-id reporting are deliberately NOT replicated.
+    "api": {"vpsUrl": ""},
     "extra_allowed_domains": [],  # additive only; still validated normally
     "resolvers": {},  # optional per-platform external resolver config (Nayan-style fallback)
     "updated_at": None,
@@ -105,6 +112,12 @@ def _merge_safe(remote: dict) -> dict:
             if isinstance(item, str) and 1 <= len(item) <= 255 and "/" not in item:
                 cleaned.append(item.lower().strip())
         merged["extra_allowed_domains"] = cleaned[:20]
+
+    api = remote.get("api")
+    if isinstance(api, dict):
+        vps_url = api.get("vpsUrl")
+        if isinstance(vps_url, str) and vps_url.startswith("https://") and len(vps_url) <= 300:
+            merged["api"]["vpsUrl"] = vps_url.rstrip("/")
 
     resolvers = remote.get("resolvers")
     if isinstance(resolvers, dict):

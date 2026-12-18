@@ -8,6 +8,9 @@ const ALLOWED_HOSTS = new Set([
   "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
   "twitter.com", "www.twitter.com", "x.com", "www.x.com",
   "pinterest.com", "www.pinterest.com", "pin.it",
+  "terabox.com", "www.terabox.com", "1024terabox.com", "teraboxapp.com",
+  "threads.net", "www.threads.net", "threads.com", "www.threads.com",
+  "likee.video", "www.likee.video",
 ]);
 
 

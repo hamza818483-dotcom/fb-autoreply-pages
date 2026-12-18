@@ -8,6 +8,9 @@ const ALLOWED_HOSTS = new Set([
   "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
   "twitter.com", "www.twitter.com", "x.com", "www.x.com",
   "pinterest.com", "www.pinterest.com", "pin.it",
+  "terabox.com", "www.terabox.com", "1024terabox.com", "teraboxapp.com",
+  "threads.net", "www.threads.net", "threads.com", "www.threads.com",
+  "likee.video", "www.likee.video",
 ]);
 
 function json(data: unknown, status = 200, provider = "SELF_HOSTED", extraHeaders: Record<string, string> = {}) {
@@ -168,11 +171,14 @@ export async function POST(request: Request) {
       : host.includes("facebook") || host === "fb.watch" ? "Facebook"
       : host.includes("instagram") ? "Instagram"
       : host.includes("tiktok") ? "TikTok"
+      : host.includes("terabox") ? "TeraBox"
+      : host.includes("threads") ? "Threads"
+      : host.includes("likee") ? "Likee"
       : host === "x.com" || host.includes("twitter.com") ? "X"
       : host === "pin.it" || host.includes("pinterest") ? "Pinterest" : "Social media";
     return json({
       error: false,
-      provider: "SELF_HOSTED",
+      provider: "NAYAN",
       platform,
       download_supported: true,
       title: typeof data.title === "string" ? data.title : "Video Found",
@@ -180,12 +186,15 @@ export async function POST(request: Request) {
       thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : undefined,
       duration: typeof data.duration === "number" ? data.duration : undefined,
       source: typeof data.platform === "string" ? data.platform : undefined,
+      resolved_via: typeof data.resolved_via === "string" ? data.resolved_via : undefined,
+      images: Array.isArray(data.images) ? data.images.filter((i): i is string => typeof i === "string") : [],
       medias: medias.map((media) => ({
         url: media.url,
         quality: media.quality || media.resolution || "Standard",
         extension: media.ext || "mp4",
         type: media.vcodec && media.vcodec !== "none" ? "video" : "audio",
         data_size: media.filesize,
+        height: typeof media.height === "number" ? media.height : undefined,
         format_id: media.format_id,
       })),
     });
