@@ -10,6 +10,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 
 import remote_config
 import external_resolver
+import facebook_scraper
 
 logger = logging.getLogger("video_extractor")
 
@@ -57,12 +58,20 @@ def validate_source(raw_url: str) -> str:
 
 
 def extract_video_info(source_url: str):
-    """Public entry point - Nayan-style architecture: this service does not
-    scrape/extract video data itself. It detects the platform from the URL
-    and calls the matching third-party resolver configured in remote_config
+    """Public entry point. Facebook is handled by our own public-page
+    scraper (facebook_scraper.py) since no reliable third-party resolver
+    host exists for it. Every other platform uses the Nayan-style
+    external-resolver architecture: detect the platform from the URL and
+    call the matching third-party resolver configured in remote_config
     ("resolvers.<platform>.base_url"), with retry. If no resolver is
     configured for that platform, this raises a clear, actionable error
     rather than silently failing."""
+    platform = external_resolver.detect_platform(source_url)
+    if platform == "facebook":
+        try:
+            return facebook_scraper.resolve_facebook_video(source_url)
+        except facebook_scraper.FacebookScrapeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
     try:
         return external_resolver.resolve_with_retry(source_url)
     except external_resolver.ResolverNotConfigured as exc:
