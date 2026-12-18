@@ -1020,7 +1020,22 @@ function CutterTab() {
 
   React.useEffect(() => {
     setHistory(loadHistory(CLIP_HISTORY_KEY));
+    // Warm the Render backend like Video Saver does on open.
+    fetch("/api/video-downloader").catch(() => {});
   }, []);
+
+  // Prefetch like Video Saver: as soon as a valid link is pasted, warm the
+  // resolver/media proxy in the background so Load feels instant.
+  React.useEffect(() => {
+    const trimmed = remoteUrl.trim();
+    if (!isValidUrl(trimmed)) return;
+    const timer = setTimeout(() => {
+      fetch(`/api/video-downloader/media?url=${encodeURIComponent(trimmed)}`, {
+        headers: { Range: "bytes=0-1023" },
+      }).then((r) => r.body?.cancel()).catch(() => {});
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [remoteUrl]);
 
   function resetForNewSource() {
     setDuration(0);
@@ -1060,7 +1075,7 @@ function CutterTab() {
     // Same link already loaded — don't re-trigger (avoids accidental duplicate API calls).
     if (lastLoadedRemoteUrl.current === trimmedUrl && sourceUrl) return;
     const platform = detectPlatform(trimmedUrl);
-    if (!["direct", "facebook", "youtube", "instagram", "tiktok"].includes(platform)) {
+    if (!["direct", "facebook", "youtube", "instagram", "tiktok", "terabox", "threads", "likee", "twitter", "pinterest"].includes(platform)) {
       setErrorMsg("এই লিংকটি supported নয়। Facebook, YouTube, Instagram, TikTok অথবা direct MP4 URL দিন।");
       return;
     }
