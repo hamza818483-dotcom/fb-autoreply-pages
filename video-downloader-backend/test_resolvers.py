@@ -99,6 +99,28 @@ class YouTubeTest(unittest.TestCase):
         self.assertEqual(result["medias"][0]["filesize"], 999)
         self.assertTrue(result["thumbnail"].endswith("/sddefault.jpg"))
 
+
+    def test_empty_status_and_nested_prepared(self):
+        # APK ytdlPick allows empty status; only non-ready is rejected.
+        er._yt_cache.clear()
+        payload = {"data": {"title": "Nested", "prepared": {
+            "video:720": {"token": "tok720"},
+            "video:360": {"status": "", "url": "https://cdn.example/360.mp4"},
+        }}}
+        with patch.object(er, "_http_post_json", return_value=payload):
+            result = er.resolve_youtube("https://youtu.be/abcdefghijk")
+        self.assertEqual([m["quality"] for m in result["medias"]], ["720p HD", "360p"])
+        self.assertEqual(result["title"], "Nested")
+
+    def test_retry_until_ready(self):
+        er._yt_cache.clear()
+        preparing = {"prepared": {"video:720": {"status": "preparing", "token": "x"}}}
+        ready = {"prepared": {"video:720": {"status": "ready", "token": "tok"}}}
+        with patch.object(er, "_http_post_json", side_effect=[preparing, preparing, ready]), \
+                patch.object(er.time, "sleep"):
+            result = er.resolve_youtube("https://youtu.be/abcdefghijk")
+        self.assertEqual(result["medias"][0]["quality"], "720p HD")
+
     def test_extract_id_forms(self):
         self.assertEqual(er.extract_youtube_id("https://www.youtube.com/shorts/abcdefghijk"), "abcdefghijk")
         self.assertIsNone(er.extract_youtube_id("https://www.youtube.com/@channel"))

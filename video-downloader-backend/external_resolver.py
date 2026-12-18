@@ -346,7 +346,8 @@ def _ytdl_pick(prepared: dict, key: str, base: str) -> str:
     entry = prepared.get(key)
     if not isinstance(entry, dict):
         return ""
-    if clean(entry.get("status")).lower() != "ready":
+    status = clean(entry.get("status")).lower()
+    if status and status != "ready":
         return ""
     for field in ("url", "saveUrl"):
         url = clean(entry.get(field))
@@ -355,6 +356,20 @@ def _ytdl_pick(prepared: dict, key: str, base: str) -> str:
     token = clean(entry.get("token"))
     return f"{base}/api/file?token={quote(token, safe='')}" if token else ""
 
+
+
+def _find_prepared(data: dict) -> dict:
+    """Locate the prepared selector map, top-level or nested."""
+    if isinstance(data.get("prepared"), dict):
+        return data["prepared"]
+    for value in data.values():
+        if isinstance(value, dict):
+            if any(k.startswith(("video:", "audio:", "m4a:")) for k in value):
+                return value
+            found = _find_prepared(value)
+            if found:
+                return found
+    return {}
 
 def _format_sizes(data: dict) -> dict[str, int]:
     """Map formatId -> sizeBytes from whichever list the resolver returns."""
@@ -406,7 +421,7 @@ def _resolve_youtube_once(source_url: str) -> dict:
         headers,
         timeout=YOUTUBE_TIMEOUT,
     )
-    prepared = data.get("prepared") if isinstance(data.get("prepared"), dict) else {}
+    prepared = _find_prepared(data)
     sizes = _format_sizes(data)
     medias = []
     for height, label in YOUTUBE_QUALITIES:
@@ -444,10 +459,11 @@ def _resolve_youtube_once(source_url: str) -> dict:
     if not medias:
         raise ResolverError("YouTube direct link not found")
 
-    duration = data.get("durationSeconds") or data.get("duration")
+    nested = data.get("data") if isinstance(data.get("data"), dict) else {}
+    duration = data.get("durationSeconds") or data.get("duration") or nested.get("durationSeconds")
     result = _result(
         "youtube",
-        data.get("title") or "YouTube Video",
+        data.get("title") or nested.get("title") or "YouTube Video",
         medias,
         thumbnail=_thumbnail(data.get("thumbnail")) or f"https://i.ytimg.com/vi/{video_id}/sddefault.jpg",
         author=data.get("author"),
@@ -459,8 +475,10 @@ def _resolve_youtube_once(source_url: str) -> dict:
 
 
 def resolve_youtube(source_url: str) -> dict:
-    retry_cfg = remote_config.get_config().get("retry", {})
-    attempts = max(1, min(int(retry_cfg.get("max_attempts", 2)), 3))
+    # APK youtubeYtdownTech retries the same resolver several times
+    # (loop bounds 5/6, 1s/2s sleeps) while formats are being prepared;
+    # a single attempt often sees no ready entries yet.
+    attempts = 5
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
@@ -469,7 +487,7 @@ def resolve_youtube(source_url: str) -> dict:
             last_exc = exc
             logger.warning("YouTube resolve attempt %d/%d failed: %s", attempt + 1, attempts, exc)
             if attempt + 1 < attempts:
-                time.sleep(1.5 * (2 ** attempt))
+                time.sleep(1.0 if attempt == 0 else 2.0)
     raise ResolverError(str(last_exc) if last_exc else "YouTube direct link not found")
 
 
