@@ -25,6 +25,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { useAuth } from "@/components/providers/auth-provider";
+import { createClient } from "@/lib/supabase";
+import { usePages } from "@/components/providers/pages-provider";
 
 /* ----------------------------------------------------------------------
  * Shared helpers
@@ -244,7 +246,10 @@ type DownloaderMedia = {
 };
 
 type DownloaderResult = {
-  provider?: "RAPIDAPI" | "SELF_HOSTED";
+  provider?: "RAPIDAPI" | "SELF_HOSTED" | "OWN_OFFICIAL";
+  ownership_verified?: boolean;
+  qualities?: string[];
+  actions?: { label: string; url: string }[];
   download_supported?: boolean;
   notice?: string;
   title?: string;
@@ -301,6 +306,10 @@ function SaverTab() {
   const [thumbQuality, setThumbQuality] = React.useState("maxresdefault");
   const [history, setHistory] = React.useState<HistoryItem[]>([]);
   const [quota, setQuota] = React.useState<RapidApiQuota | null>(null);
+  const [ownVideos, setOwnVideos] = React.useState<{ id: string; title: string; thumbnail?: string; url: string }[]>([]);
+  const [listLoading, setListLoading] = React.useState(false);
+  const { currentPageId, pages } = usePages();
+  const currentPage = pages.find((pg) => pg.page_id === currentPageId);
 
   React.useEffect(() => {
     setHistory(loadHistory(SAVER_HISTORY_KEY));
@@ -322,18 +331,24 @@ function SaverTab() {
     setResult(null);
     setLoading(true);
     try {
+      let ownPayload: Record<string, unknown> = {};
+      if (mode === "own") {
+        const sb = createClient();
+        const { data: { session } } = await sb.auth.getSession();
+        ownPayload = { page_id: currentPageId || undefined, access_token: session?.access_token };
+      }
       const res = await fetch("/api/video-downloader", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: trimmed, mode }),
+        body: JSON.stringify({ url: trimmed, mode, ...ownPayload }),
       });
       const parsedQuota = parseQuotaFromHeaders(res.headers);
       if (parsedQuota) {
         setQuota(parsedQuota);
         saveQuota(parsedQuota);
       }
-      if (!res.ok) throw new Error("Network response was not ok");
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || "Network response was not ok");
       if (data.error) throw new Error(data.message || "Failed to fetch video");
       setResult(data);
       const h = pushHistory(SAVER_HISTORY_KEY, {
@@ -363,12 +378,28 @@ function SaverTab() {
     }
   }
 
+  async function loadOwnVideos() {
+    if (!currentPageId) { setErrorMsg("আগে উপরে আপনার Facebook Page select করুন।"); return; }
+    setListLoading(true); setErrorMsg("");
+    try {
+      const sb = createClient();
+      const { data: { session } } = await sb.auth.getSession();
+      const res = await fetch("/api/video-downloader", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "own", action: "list", page_id: currentPageId, access_token: session?.access_token }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.message || "Video list আনা যায়নি।");
+      setOwnVideos(data.videos || []);
+      if (!data.videos?.length) setErrorMsg("এই Page-এ কোনো video পাওয়া যায়নি।");
+    } catch (e) { setErrorMsg(e instanceof Error ? e.message : "Video list আনা যায়নি।"); }
+    finally { setListLoading(false); }
+  }
+
   async function handleMediaDownload(media: DownloaderMedia, idx: number) {
     setDownloadingIdx(idx);
     try {
-      const dlUrl = mode === "own" && url.trim()
-        ? `/api/video-downloader/media?url=${encodeURIComponent(url.trim())}&quality=${encodeURIComponent(media.quality || "")}&type=${encodeURIComponent(media.type)}&filename=${encodeURIComponent(result?.title || "video")}`
-        : media.url;
+      const dlUrl = media.url;
       await forceDownload(dlUrl, `${result?.title || "video"}.${media.extension}`);
     } finally {
       setDownloadingIdx(null);
@@ -396,7 +427,7 @@ function SaverTab() {
         <CardHeader className="w-full min-w-0 max-w-full overflow-hidden">
           <CardTitle className="w-full min-w-0 max-w-full break-words">All-in-One Video Downloader</CardTitle>
           <CardDescription className="min-w-0 break-words">
-            Facebook, YouTube, Instagram, TikTok সহ supported public video link পেস্ট করে ভিডিও ডাউনলোড করুন।
+            Own mode-এ শুধু নিজের Facebook Page আর নিজের YouTube Channel-এর video — ownership verify করে official way-তে download।
           </CardDescription>
         </CardHeader>
         <CardContent className="w-full min-w-0 max-w-full space-y-3">
@@ -410,9 +441,36 @@ function SaverTab() {
               className="w-full h-10 rounded-lg border border-border bg-background px-3 text-[13px] font-semibold"
             >
               <option value="rapidapi">ReditApi (RapidAPI)</option>
-              <option value="own">Own (Nayan System)</option>
+              <option value="own">Own (নিজের Page / Channel — Official)</option>
             </select>
           </div>
+          {mode === "own" && (
+            <div className="space-y-2">
+              <p className="text-[12px] text-muted-foreground break-words">
+                Facebook: select করা Page{currentPage?.page_name ? ` (${currentPage.page_name})` : ""}-এর video Graph API দিয়ে আসবে।
+                YouTube: নিজের channel verify হলে Studio/Takeout download link পাবেন। অন্যের video Own mode-এ হবে না।
+              </p>
+              <Button type="button" variant="secondary" onClick={loadOwnVideos} disabled={listLoading} className="w-full">
+                {listLoading ? <Loader2 size={15} className="animate-spin" /> : <PlayCircle size={15} />}
+                আমার Page-এর video list দেখুন
+              </Button>
+              {ownVideos.length > 0 && (
+                <ul className="space-y-2 max-h-[320px] overflow-y-auto">
+                  {ownVideos.map((v) => (
+                    <li key={v.id}>
+                      <button type="button" className="flex w-full min-w-0 items-center gap-2.5 border border-border rounded-xl px-3 py-2 text-left hover:bg-muted/40"
+                        onClick={() => { setUrl(v.url); }}>
+                        {v.thumbnail ? <img src={v.thumbnail} alt="" className="h-10 w-16 shrink-0 rounded object-cover" /> : null}
+                        <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{v.title}</span>
+                        <Download size={14} className="shrink-0 text-muted-foreground" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {ownVideos.length > 0 && <p className="text-[11px] text-muted-foreground">Video বেছে নিলে link বসবে, তারপর Fetch চাপুন।</p>}
+            </div>
+          )}
           <div className="flex w-full min-w-0 max-w-full gap-2">
             <Input
               value={url}
@@ -464,7 +522,24 @@ function SaverTab() {
               />
             )}
 
-            {ytId && (
+            {result.ownership_verified && (
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-success bg-success/10 border border-success/20 rounded-xl px-3.5 py-2.5">
+                <CheckCircle2 size={15} /> Ownership verified — এটা আপনার নিজের video
+              </div>
+            )}
+            {result.qualities && result.qualities.length > 0 && (
+              <p className="text-[12px] text-muted-foreground break-words">Available quality: {result.qualities.join(", ")}</p>
+            )}
+            {result.actions && result.actions.length > 0 && (
+              <div className="flex w-full min-w-0 flex-wrap gap-2">
+                {result.actions.map((a) => (
+                  <Button key={a.url + a.label} type="button" variant="secondary" size="sm" className="max-w-full"
+                    onClick={() => window.open(a.url, "_blank", "noopener,noreferrer")}>
+                    <span className="truncate">{a.label}</span>
+                  </Button>
+                ))}
+              </div>
+            )}            {ytId && mode !== "own" && (
               <div className="flex w-full min-w-0 max-w-full gap-2">
                 <select
                   value={thumbQuality}
