@@ -217,26 +217,18 @@ def _extract_video_info_once(source_url: str, extra_extractor_args: dict | None 
 
 
 def extract_video_info(source_url: str):
-    """Public entry point: runs _extract_video_info_once with remote-config
-    driven retry + per-platform fallback extractor args. If local (yt-dlp)
-    extraction still fails after retries, and the URL looks like YouTube,
-    try the Nayan-style external resolver as a last resort (only active
-    when remote_config supplies a "resolvers.youtube.base_url")."""
+    """Public entry point — Nayan-style architecture: this service does not
+    scrape/extract video data itself. It detects the platform from the URL
+    and calls the matching third-party resolver configured in remote_config
+    ("resolvers.<platform>.base_url"), with retry. If no resolver is
+    configured for that platform, this raises a clear, actionable error
+    rather than silently failing."""
     try:
-        return extract_with_retry(source_url, _extract_video_info_once)
-    except (DownloadError, HTTPException) as exc:
-        url_lower = source_url.lower()
-        is_youtube = "youtube" in url_lower or "youtu.be" in url_lower
-        if not is_youtube:
-            raise
-        try:
-            fallback = external_resolver.resolve_youtube(source_url)
-        except Exception:  # noqa: BLE001 - external resolver is best-effort only
-            raise exc
-        if not fallback:
-            raise exc
-        logger.info("Local extraction failed; served result via external_resolver fallback.")
-        return fallback
+        return external_resolver.resolve_with_retry(source_url)
+    except external_resolver.ResolverNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except external_resolver.ResolverError as exc:
+        raise HTTPException(status_code=502, detail=f"The external resolver could not process this link: {exc}")
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -343,6 +335,16 @@ def extract(
         EXTRACTION_LOCK.release()
 
 
+# NOTE: As of the Nayan-style external-resolver architecture above,
+# /extract no longer uses yt-dlp at all — it calls the configured
+# third-party resolver and returns its direct/token URLs straight to the
+# client. This /jobs subsystem (server-side yt-dlp download + FFmpeg
+# re-encode) is now independent of /extract and is kept only for any
+# existing integration that still calls it directly with a format_id from
+# the old yt-dlp-based /extract response shape. New clients should
+# download directly from the "medias[].url" returned by /extract instead
+# of creating a job.
+#
 # Temporary download jobs adapted from the workflow in wpacademy/ytdl-wp-lite.
 # Jobs live only in this Render instance's ephemeral filesystem and memory.
 import secrets
