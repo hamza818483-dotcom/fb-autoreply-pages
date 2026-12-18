@@ -381,6 +381,7 @@ function SaverTab() {
     setHistory(loadHistory(SAVER_HISTORY_KEY));
     setQuota(loadQuota());
     // APK remote-config announcement/maintenance banner equivalent.
+    fetch("/api/video-downloader").catch(() => {});
     fetch("/config.json")
       .then((r) => r.json())
       .then((cfg) => {

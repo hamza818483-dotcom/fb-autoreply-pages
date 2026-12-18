@@ -213,3 +213,18 @@ export async function POST(request: Request) {
     }, 502);
   }
 }
+
+// Warm-up ping: the Video Saver page calls this on open so the Render
+// backend wakes from free-tier sleep before the user pastes a link,
+// matching the APK's always-ready feel.
+export async function GET() {
+  const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
+  if (!backend) return json({ ok: false, configured: false }, 503);
+  try {
+    const res = await fetch(new URL("/health", backend), { signal: AbortSignal.timeout(60000) });
+    const data = await res.json().catch(() => ({}));
+    return json({ ok: res.ok, configured: true, release: data.release ?? null });
+  } catch {
+    return json({ ok: false, configured: true }, 502);
+  }
+}
