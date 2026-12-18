@@ -598,30 +598,25 @@ function SaverTab() {
     <div className="w-full min-w-0 max-w-full overflow-hidden space-y-4">
       <Card className="w-full min-w-0 max-w-full overflow-hidden">
         <CardHeader className="w-full min-w-0 max-w-full overflow-hidden">
-          <CardTitle className="w-full min-w-0 max-w-full break-words">All-in-One Video Downloader</CardTitle>
-          <CardDescription className="min-w-0 break-words">
-            Facebook, YouTube, Instagram, TikTok, TeraBox সহ supported public video link পেস্ট করুন — APK-র মতো High/Low, YouTube quality/MP3 অপশন পাবেন।
-          </CardDescription>
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            {["Facebook", "YouTube", "Instagram", "TikTok", "TeraBox", "Threads", "Likee", "X", "Pinterest"].map((name) => (
-              <span key={name} className="text-[11px] font-semibold border border-border rounded-full px-2 py-0.5 text-muted-foreground">{name}</span>
-            ))}
+          <div className="flex items-center justify-between gap-3">
+            <CardTitle className="min-w-0 break-words">All-in-One Video Downloader</CardTitle>
+            <label className="flex shrink-0 items-center gap-2 text-[12px] font-semibold text-muted-foreground">
+              RapidAPI
+              <button
+                type="button"
+                role="switch"
+                aria-checked={mode === "rapidapi"}
+                aria-label="RapidAPI mode"
+                disabled={loading}
+                onClick={() => setMode(mode === "rapidapi" ? "own" : "rapidapi")}
+                className={`relative h-6 w-11 rounded-full transition-colors ${mode === "rapidapi" ? "bg-primary" : "bg-muted"}`}
+              >
+                <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${mode === "rapidapi" ? "left-[22px]" : "left-0.5"}`} />
+              </button>
+            </label>
           </div>
         </CardHeader>
         <CardContent className="w-full min-w-0 max-w-full space-y-3">
-          <div className="space-y-1.5">
-            <Label htmlFor="video-downloader-mode">Mode Select</Label>
-            <select
-              id="video-downloader-mode"
-              value={mode}
-              onChange={(e) => setMode(e.target.value as "rapidapi" | "own")}
-              disabled={loading}
-              className="w-full h-10 rounded-lg border border-border bg-background px-3 text-[13px] font-semibold"
-            >
-              <option value="own">Nayan System (APK moto — FB / YT / TikTok / TeraBox)</option>
-              <option value="rapidapi">ReditApi (RapidAPI)</option>
-            </select>
-          </div>
           {remoteNotice && (
             <div className="text-[13px] text-warning bg-warning/10 border border-warning/20 rounded-xl px-3.5 py-2.5 break-words">{remoteNotice}</div>
           )}
@@ -1235,23 +1230,9 @@ function CutterTab() {
       <Card>
         <CardHeader>
           <CardTitle>ভিডিও লোড করুন</CardTitle>
-          <CardDescription>ভিডিও ফাইল আপলোড করুন অথবা Facebook/YouTube/Instagram/TikTok/direct video link দিন</CardDescription>
+          <CardDescription>Facebook/YouTube/Instagram/TikTok/direct video link দিন</CardDescription>
         </CardHeader>
         <CardContent className="w-full min-w-0 max-w-full space-y-3">
-          <div>
-            <Label>ফাইল আপলোড</Label>
-            <input
-              type="file"
-              accept="video/*"
-              onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
-              className="block w-full text-[13px] mt-1.5 file:mr-3 file:h-9 file:rounded-lg file:border-0 file:bg-secondary file:text-secondary-foreground file:px-3.5 file:text-[13px] file:font-semibold"
-            />
-          </div>
-
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <div className="h-px bg-border flex-1" /> অথবা <div className="h-px bg-border flex-1" />
-          </div>
-
           <div className="flex gap-2">
             <Input
               value={remoteUrl}
