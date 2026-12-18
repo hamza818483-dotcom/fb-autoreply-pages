@@ -379,6 +379,42 @@ function SaverTab() {
     setQuota(loadQuota());
   }, []);
 
+  // APK-style prefetch: as soon as a valid link is pasted, resolve it in
+  // the background (single-entry cache, like prefetchYouTube) so tapping
+  // Fetch feels instant instead of starting the resolve from zero.
+  const prefetchRef = React.useRef<{ key: string; promise: Promise<DownloaderResult> } | null>(null);
+
+  function startPrefetch(trimmed: string) {
+    const key = `${mode}:${trimmed}`;
+    if (prefetchRef.current?.key === key) return prefetchRef.current.promise;
+    const promise = fetchVideoInfoWithRetry(
+      { url: trimmed, mode },
+      () => {},
+      (headers) => {
+        const parsedQuota = parseQuotaFromHeaders(headers);
+        if (parsedQuota) {
+          setQuota(parsedQuota);
+          saveQuota(parsedQuota);
+        }
+      },
+    ) as Promise<DownloaderResult>;
+    promise.catch(() => {
+      if (prefetchRef.current?.key === key) prefetchRef.current = null;
+    });
+    prefetchRef.current = { key, promise };
+    return promise;
+  }
+
+  React.useEffect(() => {
+    const trimmed = url.trim();
+    if (!isValidUrl(trimmed)) return;
+    const timer = setTimeout(() => {
+      startPrefetch(trimmed);
+    }, 700);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, mode]);
+
   function clearHistory() {
     window.localStorage.removeItem(SAVER_HISTORY_KEY);
     setHistory([]);
@@ -395,17 +431,7 @@ function SaverTab() {
     setResult(null);
     setLoading(true);
     try {
-      const data = await fetchVideoInfoWithRetry(
-        { url: trimmed, mode },
-        (attempt) => setRetryNotice(`আবার চেষ্টা হচ্ছে (${attempt}/3)...`),
-        (headers) => {
-          const parsedQuota = parseQuotaFromHeaders(headers);
-          if (parsedQuota) {
-            setQuota(parsedQuota);
-            saveQuota(parsedQuota);
-          }
-        },
-      );
+      const data = await startPrefetch(trimmed);
       setResult(data);
       const h = pushHistory(SAVER_HISTORY_KEY, {
         id: crypto.randomUUID(),
