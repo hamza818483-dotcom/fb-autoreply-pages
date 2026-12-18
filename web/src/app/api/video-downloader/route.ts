@@ -27,6 +27,39 @@ function extractQuotaHeaders(headers: Headers): Record<string, string> {
   return result;
 }
 
+
+// Transient-failure retry for official APIs only (oEmbed/Data API/Graph/
+// Supabase): network errors, 429 and 5xx get up to 3 attempts with
+// exponential backoff, honouring Retry-After (capped). Permanent 4xx
+// (403 ownership, 404, bad token) are returned immediately.
+async function fetchWithRetry(url: string, init: RequestInit = {}, attempts = 3): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const res = await fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(20000) });
+      const transient = res.status === 429 || res.status >= 500;
+      if (!transient || attempt === attempts - 1) return res;
+      const retryAfter = Number(res.headers.get("retry-after"));
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 5000)
+        : 600 * 2 ** attempt;
+      await new Promise((r) => setTimeout(r, wait));
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts - 1) throw error;
+      await new Promise((r) => setTimeout(r, 600 * 2 ** attempt));
+    }
+  }
+  throw lastError;
+}
+function graphErrorMessage(data: Record<string, any>, fallback: string): string {
+  const code = data?.error?.code;
+  if (code === 190) return "Facebook Page token-এর মেয়াদ শেষ — Page আবার connect করে চেষ্টা করুন।";
+  if (code === 200 || code === 10 || code === 294) return "Page token-এ video পড়ার permission নেই — Page reconnect করে permission দিন।";
+  if (code === 4 || code === 17 || code === 32 || code === 613) return "Facebook rate limit — কিছুক্ষণ পরে আবার চেষ্টা করুন।";
+  return data?.error?.message || fallback;
+}
+
 type RapidProvider = { host: string; keys: string[] };
 function parseRapidKeys(raw: string | undefined): string[] {
   return (raw || "").split(",").map((key) => key.trim()).filter(Boolean);
@@ -129,7 +162,7 @@ export async function POST(request: Request) {
     if (!videoId) return json({ error: true, message: "YouTube video ID বোঝা যায়নি।" }, 400, "OWN_OFFICIAL");
     let title = "YouTube Video", author: string | undefined, thumbnail: string | undefined;
     try {
-      const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(source.toString())}&format=json`, { signal: AbortSignal.timeout(10000) });
+      const oe = await fetchWithRetry(`https://www.youtube.com/oembed?url=${encodeURIComponent(source.toString())}&format=json`, { signal: AbortSignal.timeout(10000) });
       if (oe.ok) { const d = await oe.json() as Record<string, unknown>; title = String(d.title || title); author = d.author_name as string; thumbnail = d.thumbnail_url as string; }
     } catch { /* preview is best-effort */ }
     const apiKey = process.env.YOUTUBE_API_KEY;
@@ -137,7 +170,7 @@ export async function POST(request: Request) {
     let verified = false;
     if (apiKey && ownChannel) {
       try {
-        const r = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${videoId}&key=${encodeURIComponent(apiKey)}`, { signal: AbortSignal.timeout(10000) });
+        const r = await fetchWithRetry(`https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${videoId}&key=${encodeURIComponent(apiKey)}`, { signal: AbortSignal.timeout(10000) });
         const d = await r.json() as { items?: Array<{ snippet?: { channelId?: string; title?: string; channelTitle?: string; thumbnails?: { high?: { url?: string } } } }> };
         const item = d.items?.[0];
         if (!item) return json({ error: true, message: "Video পাওয়া যায়নি (private/deleted হতে পারে)।" }, 404, "OWN_OFFICIAL");
@@ -147,7 +180,7 @@ export async function POST(request: Request) {
         verified = true;
         title = item.snippet?.title || title; author = item.snippet?.channelTitle || author;
         thumbnail = item.snippet?.thumbnails?.high?.url || thumbnail;
-      } catch { return json({ error: true, message: "YouTube ownership verify করা যায়নি, আবার চেষ্টা করুন।" }, 502, "OWN_OFFICIAL"); }
+      } catch { return json({ error: true, message: "YouTube ownership verify করা যায়নি — network/API সমস্যা হতে পারে, আবার চেষ্টা করুন।", retryable: true }, 502, "OWN_OFFICIAL"); }
     }
     return json({
       error: false, provider: "OWN_OFFICIAL", platform: "YouTube",
@@ -171,7 +204,7 @@ export async function POST(request: Request) {
   if (!userToken) return json({ error: true, message: "লগইন প্রয়োজন।" }, 401, "OWN_OFFICIAL");
   const SB_URL = "https://wbdyjpjbczfunyhhmtry.supabase.co";
   const SB_PUBLISHABLE = "sb_publishable_aQq0-MD_7-rw8sLgAtbJFw_x49dHVmZ";
-  const ownRes = await fetch(
+  const ownRes = await fetchWithRetry(
     `${SB_URL}/rest/v1/fb_pages?page_id=eq.${encodeURIComponent(pageId)}&select=page_id,page_name,page_access_token`,
     { headers: { apikey: SB_PUBLISHABLE, Authorization: `Bearer ${userToken}` }, signal: AbortSignal.timeout(10000) },
   ).catch(() => null);
@@ -187,13 +220,13 @@ export async function POST(request: Request) {
     u.searchParams.set("fields", fields);
     for (const [k,val] of Object.entries(extra)) u.searchParams.set(k, val);
     u.searchParams.set("access_token", pageToken);
-    const r = await fetch(u.toString(), { signal: AbortSignal.timeout(20000) });
+    const r = await fetchWithRetry(u.toString());
     return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) as Record<string, any> };
   };
 
   if (isListAction) {
     const { ok, data } = await graphGet(`${encodeURIComponent(pageId)}/videos`, "id,title,description,picture,length,created_time,permalink_url", { limit: "25" });
-    if (!ok) return json({ error: true, message: data?.error?.message || "Page video list আনা যায়নি। Page token-এর permission check করুন।" }, 502, "OWN_OFFICIAL");
+    if (!ok) return json({ error: true, message: graphErrorMessage(data, "Page video list আনা যায়নি। Page token-এর permission check করুন।"), retryable: true }, 502, "OWN_OFFICIAL");
     const videos = (Array.isArray(data.data) ? data.data : []).map((v: any) => ({
       id: v.id, title: v.title || v.description || "Untitled video", thumbnail: v.picture,
       duration: v.length, created_time: v.created_time,
@@ -205,7 +238,7 @@ export async function POST(request: Request) {
   const videoId = source ? await extractFacebookVideoId(source) : null;
   if (!videoId) return json({ error: true, message: "Facebook video ID বোঝা যায়নি — Page-এর video list থেকে বেছে নিন অথবা video link দিন।" }, 400, "OWN_OFFICIAL");
   const { ok, data: v } = await graphGet(encodeURIComponent(videoId), "id,title,description,source,picture,length,created_time,permalink_url,from{id,name},format");
-  if (!ok) return json({ error: true, message: v?.error?.message || "Graph API থেকে video আনা যায়নি।" }, 502, "OWN_OFFICIAL");
+  if (!ok) return json({ error: true, message: graphErrorMessage(v, "Graph API থেকে video আনা যায়নি।"), retryable: true }, 502, "OWN_OFFICIAL");
   if (String(v.from?.id || "") !== String(pageId)) {
     return json({ error: true, message: "এটা আপনার Page-এর video না — Own mode-এ অন্যের video নামানো যাবে না।" }, 403, "OWN_OFFICIAL");
   }

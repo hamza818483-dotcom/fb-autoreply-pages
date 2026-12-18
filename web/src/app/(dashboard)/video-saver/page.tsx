@@ -303,6 +303,9 @@ function SaverTab() {
   const [errorMsg, setErrorMsg] = React.useState("");
   const [result, setResult] = React.useState<DownloaderResult | null>(null);
   const [downloadingIdx, setDownloadingIdx] = React.useState<number | null>(null);
+  const [retryMsg, setRetryMsg] = React.useState("");
+  const [dlProgress, setDlProgress] = React.useState<{ idx: number; received: number; total: number; status: "downloading" | "paused" | "error"; message?: string } | null>(null);
+  const dlRef = React.useRef<{ chunks: Uint8Array[]; received: number; total: number; url: string; filename: string; idx: number; controller: AbortController | null; paused: boolean } | null>(null);
   const [thumbQuality, setThumbQuality] = React.useState("maxresdefault");
   const [history, setHistory] = React.useState<HistoryItem[]>([]);
   const [quota, setQuota] = React.useState<RapidApiQuota | null>(null);
@@ -321,13 +324,45 @@ function SaverTab() {
     setHistory([]);
   }
 
+
+  // Retry transient failures (network / 429 / 5xx) up to 3 attempts with
+  // backoff; permanent errors (403 ownership, 400 bad link) fail fast.
+  async function postDownloader(payload: Record<string, unknown>) {
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch("/api/video-downloader", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const parsedQuota = parseQuotaFromHeaders(res.headers);
+        if (parsedQuota) { setQuota(parsedQuota); saveQuota(parsedQuota); }
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && !data.error) return data;
+        const message = data.message || `Request failed (HTTP ${res.status})`;
+        const transient = res.status === 429 || res.status >= 500 || data.retryable;
+        if (!transient || attempt === 2) throw new Error(message);
+        lastError = new Error(message);
+      } catch (e) {
+        if (e instanceof Error && attempt === 2) throw e;
+        if (!(e instanceof TypeError) && attempt === 2) throw e;
+        lastError = e instanceof Error ? e : new Error("Network সমস্যা");
+        if (!(e instanceof TypeError)) throw e;
+      }
+      setRetryMsg(`আবার চেষ্টা হচ্ছে (${attempt + 2}/3)...`);
+      await new Promise((r) => setTimeout(r, 800 * 2 ** attempt));
+    }
+    throw lastError || new Error("Fetch করা যায়নি।");
+  }
+
   async function handleFetch() {
     const trimmed = url.trim();
     if (!isValidUrl(trimmed)) {
       setErrorMsg("সঠিক ভিডিও URL দিন।");
       return;
     }
-    setErrorMsg("");
+    setErrorMsg(""); setRetryMsg("");
     setResult(null);
     setLoading(true);
     try {
@@ -337,19 +372,7 @@ function SaverTab() {
         const { data: { session } } = await sb.auth.getSession();
         ownPayload = { page_id: currentPageId || undefined, access_token: session?.access_token };
       }
-      const res = await fetch("/api/video-downloader", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: trimmed, mode, ...ownPayload }),
-      });
-      const parsedQuota = parseQuotaFromHeaders(res.headers);
-      if (parsedQuota) {
-        setQuota(parsedQuota);
-        saveQuota(parsedQuota);
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.message || "Network response was not ok");
-      if (data.error) throw new Error(data.message || "Failed to fetch video");
+      const data = await postDownloader({ url: trimmed, mode, ...ownPayload });
       setResult(data);
       const h = pushHistory(SAVER_HISTORY_KEY, {
         id: crypto.randomUUID(),
@@ -374,7 +397,7 @@ function SaverTab() {
       });
       setHistory(h);
     } finally {
-      setLoading(false);
+      setLoading(false); setRetryMsg("");
     }
   }
 
@@ -384,26 +407,78 @@ function SaverTab() {
     try {
       const sb = createClient();
       const { data: { session } } = await sb.auth.getSession();
-      const res = await fetch("/api/video-downloader", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "own", action: "list", page_id: currentPageId, access_token: session?.access_token }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.error) throw new Error(data.message || "Video list আনা যায়নি।");
+      const data = await postDownloader({ mode: "own", action: "list", page_id: currentPageId, access_token: session?.access_token });
       setOwnVideos(data.videos || []);
       if (!data.videos?.length) setErrorMsg("এই Page-এ কোনো video পাওয়া যায়নি।");
     } catch (e) { setErrorMsg(e instanceof Error ? e.message : "Video list আনা যায়নি।"); }
-    finally { setListLoading(false); }
+    finally { setListLoading(false); setRetryMsg(""); }
   }
 
-  async function handleMediaDownload(media: DownloaderMedia, idx: number) {
-    setDownloadingIdx(idx);
+  // Streaming download manager: progress bar, pause (keeps received
+  // chunks) and resume via HTTP Range where the host supports it. If the
+  // host ignores Range (200 instead of 206) resume restarts cleanly
+  // instead of corrupting the file. CORS-blocked hosts fall back to a
+  // normal browser download in a new tab.
+  async function runDownload(resume: boolean) {
+    const st = dlRef.current;
+    if (!st) return;
+    st.paused = false;
+    const controller = new AbortController();
+    st.controller = controller;
+    setDownloadingIdx(st.idx);
+    setDlProgress({ idx: st.idx, received: st.received, total: st.total, status: "downloading" });
     try {
-      const dlUrl = media.url;
-      await forceDownload(dlUrl, `${result?.title || "video"}.${media.extension}`);
-    } finally {
+      const headers: Record<string, string> = {};
+      if (resume && st.received > 0) headers.Range = `bytes=${st.received}-`;
+      const res = await fetch(st.url, { headers, signal: controller.signal });
+      if (!res.ok && res.status !== 206) throw new Error(`Download failed (HTTP ${res.status}) — link-এর মেয়াদ শেষ হতে পারে, আবার Fetch করুন।`);
+      if (resume && st.received > 0 && res.status !== 206) { st.chunks = []; st.received = 0; }
+      const len = Number(res.headers.get("content-length") || 0);
+      if (len) st.total = res.status === 206 ? st.received + len : len;
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("Browser streaming support করে না।");
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) { st.chunks.push(value); st.received += value.byteLength; }
+        setDlProgress({ idx: st.idx, received: st.received, total: st.total, status: "downloading" });
+      }
+      const blob = new Blob(st.chunks as BlobPart[], { type: res.headers.get("content-type") || "video/mp4" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl; a.download = st.filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+      dlRef.current = null; setDlProgress(null); setDownloadingIdx(null);
+    } catch (e) {
+      if (st.paused) {
+        setDlProgress({ idx: st.idx, received: st.received, total: st.total, status: "paused" });
+        setDownloadingIdx(null);
+        return;
+      }
+      const cors = e instanceof TypeError;
+      setDlProgress({ idx: st.idx, received: st.received, total: st.total, status: "error",
+        message: cors ? "সরাসরি download browser-এ আটকেছে — নতুন tab-এ খুলে দিচ্ছি, ওখান থেকে save করুন।" : (e instanceof Error ? e.message : "Download হয়নি।") });
       setDownloadingIdx(null);
+      if (cors) window.open(st.url, "_blank", "noopener,noreferrer");
     }
+  }
+  function handleMediaDownload(media: DownloaderMedia, idx: number) {
+    dlRef.current = { chunks: [], received: 0, total: media.data_size || 0, url: media.url,
+      filename: `${result?.title || "video"}.${media.extension}`, idx, controller: null, paused: false };
+    void runDownload(false);
+  }
+  function pauseDownload() {
+    const st = dlRef.current;
+    if (!st) return;
+    st.paused = true;
+    st.controller?.abort();
+  }
+  function resumeDownload() { void runDownload(true); }
+  function cancelDownload() {
+    const st = dlRef.current;
+    if (st) { st.paused = false; st.controller?.abort(); }
+    dlRef.current = null; setDlProgress(null); setDownloadingIdx(null);
   }
 
   // Download History-তে থাকা পুরনো একটা আইটেমে ক্লিক করলে সেই সময়ের result
@@ -493,6 +568,7 @@ function SaverTab() {
             </div>
           )}
 
+          {retryMsg && <p className="text-[12px] text-muted-foreground">{retryMsg}</p>}
           {quota && (quota.limit !== null || quota.remaining !== null) && (
             <div className="flex w-full min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden text-[12px] text-muted-foreground bg-muted/40 border rounded-xl px-3.5 py-2">
               <span className="min-w-0 truncate">
@@ -577,7 +653,7 @@ function SaverTab() {
                 result.medias.map((media, idx) => (
                   <div
                     key={idx}
-                    className="flex w-full min-w-0 max-w-full items-center justify-between gap-2.5 overflow-hidden border border-border rounded-xl px-3.5 py-2.5"
+                    className="flex w-full min-w-0 max-w-full flex-wrap items-center justify-between gap-2.5 overflow-hidden border border-border rounded-xl px-3.5 py-2.5"
                   >
                     <div className="min-w-0 flex-1 overflow-hidden">
                       <div className="text-[13px] font-semibold truncate">{formatQuality(media.quality)}</div>
@@ -599,6 +675,20 @@ function SaverTab() {
                       )}
                       Download
                     </Button>
+                    {dlProgress && dlProgress.idx === idx && (
+                      <div className="w-full min-w-0 space-y-1.5 pt-1">
+                        <div className="h-2 w-full overflow-hidden rounded bg-muted">
+                          <div className="h-full bg-primary transition-all" style={{ width: dlProgress.total ? `${Math.min(100, Math.round((dlProgress.received / dlProgress.total) * 100))}%` : "30%" }} />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+                          <span>{formatFileSize(dlProgress.received)}{dlProgress.total ? ` / ${formatFileSize(dlProgress.total)} (${Math.min(100, Math.round((dlProgress.received / dlProgress.total) * 100))}%)` : ""} {dlProgress.status === "paused" ? "— Paused" : dlProgress.status === "error" ? "" : "— Download হচ্ছে..."}</span>
+                          {dlProgress.status === "downloading" && <Button type="button" size="sm" variant="secondary" onClick={pauseDownload}>Pause</Button>}
+                          {dlProgress.status === "paused" && <Button type="button" size="sm" variant="secondary" onClick={resumeDownload}>Resume</Button>}
+                          {dlProgress.status !== "error" && <Button type="button" size="sm" variant="ghost" onClick={cancelDownload}>Cancel</Button>}
+                        </div>
+                        {dlProgress.message && <p className="break-words text-[12px] text-destructive">{dlProgress.message}</p>}
+                      </div>
+                    )}
                   </div>
                 ))
               ) : (
