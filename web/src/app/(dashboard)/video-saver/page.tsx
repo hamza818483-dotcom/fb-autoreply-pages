@@ -1478,9 +1478,24 @@ function CutterTab() {
             </div>
 
             {!processing ? (
-              <Button type="button" className="w-full" onClick={handleCutAndSave} disabled={!duration}>
-                <Scissors size={16} /> Cut &amp; Save
-              </Button>
+              <div className="space-y-2">
+                <Button type="button" className="w-full" disabled={!duration || !remoteUrl.trim()}
+                  onClick={() => {
+                    const startSec = toSeconds(start) ?? 0;
+                    const endSec = toSeconds(end) ?? duration;
+                    const a = document.createElement("a");
+                    a.href = `/api/video-downloader/clip?url=${encodeURIComponent(remoteUrl.trim())}&start=${startSec}&end=${endSec}`;
+                    a.download = "clip.mp4";
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                  }}>
+                  <Scissors size={16} /> Instant Cut &amp; Download
+                </Button>
+                <Button type="button" variant="secondary" className="w-full" onClick={handleCutAndSave} disabled={!duration}>
+                  <Scissors size={16} /> Cut &amp; Save (browser)
+                </Button>
+              </div>
             ) : (
               <div className="space-y-2">
                 <div className="h-2.5 rounded-full bg-muted overflow-hidden">

@@ -3,10 +3,12 @@ import hmac
 import logging
 import os
 import re
+import subprocess
 import threading
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 
 import remote_config
 import external_resolver
@@ -141,3 +143,60 @@ def extract(
     finally:
         gc.collect()
         EXTRACTION_LOCK.release()
+
+
+@app.get("/clip")
+def clip(
+    url: str = Query(..., min_length=8, max_length=4096),
+    start: float = Query(0, ge=0, le=86400),
+    end: float = Query(..., gt=0, le=86400),
+    format_id: str = Query("", max_length=80),
+    x_api_key: str | None = Header(default=None),
+):
+    """Instant clip: resolve like the APK system, then ffmpeg stream-copy
+    only the selected span and stream it back. No re-encode, so the cut
+    starts arriving almost immediately (keyframe-accurate within ~1s)."""
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="Backend API key is not configured.")
+    if not x_api_key or not hmac.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid API key.")
+    if end <= start or end - start > 3600:
+        raise HTTPException(status_code=400, detail="Clip span must be between 0 and 3600 seconds.")
+    source_url = validate_source(url)
+    info = extract_video_info(source_url)
+    medias = [m for m in info.get("medias", []) if m.get("url")]
+    selected = None
+    if format_id:
+        selected = next((m for m in medias if m.get("format_id") == format_id), None)
+    if selected is None:
+        selected = next((m for m in medias if m.get("vcodec") not in (None, "none")), medias[0] if medias else None)
+    if not selected:
+        raise HTTPException(status_code=404, detail="No downloadable format found for this link.")
+    try:
+        import imageio_ffmpeg
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        raise HTTPException(status_code=503, detail="Clip engine is not available on the server.")
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
+        "-i", selected["url"],
+        "-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4", "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def stream():
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            proc.kill()
+
+    return StreamingResponse(stream(), media_type="video/mp4", headers={
+        "Content-Disposition": 'attachment; filename="clip.mp4"',
+        "Cache-Control": "no-store",
+    })
