@@ -12,6 +12,9 @@ import yt_dlp
 from fastapi import FastAPI, Header, HTTPException, Query
 from yt_dlp.utils import DownloadError
 
+import remote_config
+from retry_extract import extract_with_retry
+
 logger = logging.getLogger("video_extractor")
 
 class YtDlpDiagnosticLogger:
@@ -55,6 +58,14 @@ app = FastAPI(title="Self-hosted Video Extractor", version="1.2.0")
 API_KEY = os.environ.get("API_KEY", "")
 EXTRACTION_LOCK = threading.BoundedSemaphore(1)
 
+
+@app.on_event("startup")
+def _start_remote_config_refresh():
+    # No-op if REMOTE_CONFIG_URL is unset; otherwise fetches once immediately
+    # and then refreshes on an interval in a background thread.
+    remote_config.start_background_refresh()
+
+
 ALLOWED_DOMAINS = {
     "youtube.com", "youtu.be",
     "facebook.com", "fb.watch",
@@ -79,7 +90,9 @@ def validate_source(raw_url: str) -> str:
         raise HTTPException(status_code=400, detail="Only HTTP(S) video links are supported.")
     if parsed.username or parsed.password or port not in (None, 80, 443):
         raise HTTPException(status_code=400, detail="This URL is not supported.")
-    if not any(host == domain or host.endswith("." + domain) for domain in ALLOWED_DOMAINS):
+    extra_domains = set(remote_config.get_config().get("extra_allowed_domains", []))
+    allowed = ALLOWED_DOMAINS | extra_domains
+    if not any(host == domain or host.endswith("." + domain) for domain in allowed):
         raise HTTPException(status_code=400, detail="This platform is not supported.")
     return raw_url
 
@@ -116,7 +129,7 @@ def describe_format(fmt):
     }
 
 
-def extract_video_info(source_url: str):
+def _extract_video_info_once(source_url: str, extra_extractor_args: dict | None = None):
     # yt-dlp automatically uses Deno when installed. yt-dlp[default] supplies
     # the matching yt-dlp-ejs challenge solver package required by YouTube.
     options = {
@@ -136,9 +149,11 @@ def extract_video_info(source_url: str):
         "fragment_retries": 2,
         "ignoreerrors": False,
     }
+    if extra_extractor_args:
+        options["extractor_args"] = extra_extractor_args
     logger.info(
-        "Starting extraction: yt-dlp=%s, youtube_player_client=default",
-        yt_dlp.version.__version__,
+        "Starting extraction: yt-dlp=%s, extractor_args=%s",
+        yt_dlp.version.__version__, bool(extra_extractor_args),
     )
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(source_url, download=False)
@@ -147,6 +162,12 @@ def extract_video_info(source_url: str):
         raise DownloadError("No video information was returned.")
     if isinstance(info, dict) and info.get("_type") == "playlist":
         raise HTTPException(status_code=400, detail="Playlists are not supported. Use a single video link.")
+
+    if not remote_config.is_platform_enabled(info.get("extractor_key") or info.get("extractor")):
+        raise HTTPException(
+            status_code=503,
+            detail="This platform is temporarily disabled by the service configuration. Please try again later.",
+        )
 
     formats = info.get("formats") or []
     progressive = []
@@ -194,6 +215,12 @@ def extract_video_info(source_url: str):
     }
 
 
+def extract_video_info(source_url: str):
+    """Public entry point: runs _extract_video_info_once with remote-config
+    driven retry + per-platform fallback extractor args."""
+    return extract_with_retry(source_url, _extract_video_info_once)
+
+
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"ok": True, "service": "video-extractor", "health": "/health"}
@@ -216,6 +243,7 @@ def health():
         "job_queue_limit": JOB_QUEUE_LIMIT,
         "youtube_player_client": "yt-dlp default (not forced)",
         "youtube_diagnostics": "redacted verbose diagnostics enabled",
+        "remote_config": remote_config.get_status(),
     }
 
 
@@ -228,6 +256,13 @@ def extract(
         raise HTTPException(status_code=503, detail="Backend API key is not configured.")
     if not x_api_key or not hmac.compare_digest(x_api_key, API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key.")
+
+    maintenance = remote_config.get_config().get("maintenance", {})
+    if maintenance.get("active"):
+        raise HTTPException(
+            status_code=503,
+            detail=maintenance.get("message") or "The service is temporarily under maintenance. Please try again later.",
+        )
 
     source_url = validate_source(url)
     if not EXTRACTION_LOCK.acquire(blocking=False):
