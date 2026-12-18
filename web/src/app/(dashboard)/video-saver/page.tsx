@@ -244,6 +244,7 @@ export default function VideoSaverPage() {
  * ------------------------------------------------------------------- */
 
 type DownloaderMedia = {
+  format_id?: string;
   quality?: string;
   type: string;
   extension: string;
@@ -546,9 +547,18 @@ function SaverTab() {
 
   function handleMediaDownload(media: DownloaderMedia, idx: number) {
     if (saveVideoFromUrl(media.url, `${result?.title || "video"}.${media.extension}`)) return;
+    // APK downloads natively, so no CORS. In the browser, fetching the
+    // CDN/token URL directly is blocked by CORS for most platforms, so
+    // stream through our own media proxy instead: it re-resolves the
+    // source link server-side, picks this format_id, and forwards the
+    // bytes with Range support for pause/resume.
+    const source = url.trim();
+    const downloadUrl = mode === "own" && media.format_id && isValidUrl(source)
+      ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(media.format_id)}&filename=${encodeURIComponent(result?.title || "video")}`
+      : media.url;
     downloadRef.current = {
       controller: null, chunks: [], received: 0, total: media.data_size || null,
-      media, idx, filename: `${result?.title || "video"}.${media.extension}`,
+      media: { ...media, url: downloadUrl }, idx, filename: `${result?.title || "video"}.${media.extension}`,
       paused: false, cancelled: false,
     };
     void runManagedDownload();
