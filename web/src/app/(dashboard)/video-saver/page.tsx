@@ -366,7 +366,10 @@ function SaverTab() {
   async function handleMediaDownload(media: DownloaderMedia, idx: number) {
     setDownloadingIdx(idx);
     try {
-      await forceDownload(media.url, `${result?.title || "video"}.${media.extension}`);
+      const dlUrl = mode === "own" && url.trim()
+        ? `/api/video-downloader/media?url=${encodeURIComponent(url.trim())}&quality=${encodeURIComponent(media.quality || "")}&type=${encodeURIComponent(media.type)}&filename=${encodeURIComponent(result?.title || "video")}`
+        : media.url;
+      await forceDownload(dlUrl, `${result?.title || "video"}.${media.extension}`);
     } finally {
       setDownloadingIdx(null);
     }
@@ -407,7 +410,7 @@ function SaverTab() {
               className="w-full h-10 rounded-lg border border-border bg-background px-3 text-[13px] font-semibold"
             >
               <option value="rapidapi">ReditApi (RapidAPI)</option>
-              <option value="own">Own (Render + yt-dlp)</option>
+              <option value="own">Own (Nayan System)</option>
             </select>
           </div>
           <div className="flex w-full min-w-0 max-w-full gap-2">
@@ -418,6 +421,7 @@ function SaverTab() {
               placeholder="ভিডিও লিংক পেস্ট করুন..."
               className="flex-1 min-w-0"
             />
+            <Button type="button" variant="secondary" className="shrink-0" onClick={async () => { try { setUrl(await navigator.clipboard.readText()); } catch {} }}>Paste</Button>
             <Button type="button" onClick={handleFetch} disabled={loading} className="shrink-0">
               {loading ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
               Fetch

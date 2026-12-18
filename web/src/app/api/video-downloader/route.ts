@@ -139,14 +139,21 @@ async function handleYouTube(videoUrl: string) {
 
     const formats = Array.isArray(data.formats) ? data.formats as Array<Record<string, unknown>> : [];
     const token = typeof data.token === "string" ? data.token : undefined;
-
+    // APK system: oEmbed for title/author/thumbnail fallback.
+    let oembed: Record<string, unknown> = {};
+    try {
+      const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`, { signal: AbortSignal.timeout(15000) });
+      if (oe.ok) oembed = await oe.json() as Record<string, unknown>;
+    } catch {}
+    const seen = new Set<string>();
     const medias = formats.map((f) => ({
       url: typeof f.url === "string" ? f.url : (token ? `https://ytdownloader.tech/api/file?token=${token}` : ""),
-      quality: typeof f.quality === "string" ? f.quality : (typeof f.qualityLabel === "string" ? f.qualityLabel : "Standard"),
+      quality: typeof f.qualityLabel === "string" ? f.qualityLabel : (typeof f.quality === "string" ? f.quality : (typeof f.height === "number" ? `${f.height}p` : "Standard")),
       extension: typeof f.container === "string" ? f.container : "mp4",
       type: "video",
-      data_size: typeof f.contentLength === "number" ? f.contentLength : undefined,
-    })).filter((m) => m.url);
+      data_size: typeof f.contentLength === "number" ? f.contentLength : (typeof f.filesize === "number" ? f.filesize : undefined),
+    })).filter((m) => m.url && !seen.has(m.quality + m.extension) && seen.add(m.quality + m.extension))
+      .sort((a, b) => (parseInt(b.quality) || 0) - (parseInt(a.quality) || 0));
 
     if (token) {
       medias.push({
@@ -163,9 +170,9 @@ async function handleYouTube(videoUrl: string) {
       provider: "SELF_HOSTED",
       platform: "YouTube",
       download_supported: true,
-      title: typeof data.title === "string" ? data.title : "Video Found",
-      author: typeof data.author === "string" ? data.author : undefined,
-      thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : undefined,
+      title: typeof data.title === "string" ? data.title : (typeof oembed.title === "string" ? oembed.title : "Video Found"),
+      author: typeof data.author === "string" ? data.author : (typeof oembed.author_name === "string" ? oembed.author_name : undefined),
+      thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : (typeof oembed.thumbnail_url === "string" ? oembed.thumbnail_url : undefined),
       duration: typeof data.duration === "number" ? data.duration : undefined,
       medias,
     });
@@ -197,11 +204,12 @@ async function handleFacebook(videoUrl: string) {
 
     const extract = (pattern: RegExp) => {
       const m = html.match(pattern);
-      return m ? m[1].replace(/\\\//g, "/").replace(/&amp;/g, "&") : null;
+      if (!m) return null;
+      try { return JSON.parse(`"${m[1].replace(/"/g, '\\"')}"`).replace(/&amp;/g, "&"); }
+      catch { return m[1].replace(/\\\//g, "/").replace(/&amp;/g, "&"); }
     };
-
-    const hd = extract(/"browser_native_hd_url":"([^"]+)"/) || extract(/hd_src:"([^"]+)"/);
-    const sd = extract(/"browser_native_sd_url":"([^"]+)"/) || extract(/sd_src:"([^"]+)"/);
+    const hd = extract(/"browser_native_hd_url":"([^"]+)"/) || extract(/"playable_url_quality_hd":"([^"]+)"/) || extract(/hd_src:"([^"]+)"/);
+    const sd = extract(/"browser_native_sd_url":"([^"]+)"/) || extract(/"playable_url":"([^"]+)"/) || extract(/sd_src:"([^"]+)"/);
 
     if (!hd && !sd) {
       return json({
@@ -210,7 +218,8 @@ async function handleFacebook(videoUrl: string) {
       }, 422);
     }
 
-    const titleMatch = html.match(/<title>(.*?)<\/title>/);
+    const titleMatch = html.match(/property="og:title" content="([^"]+)"/) || html.match(/<title>(.*?)<\/title>/);
+    const thumbMatch = html.match(/property="og:image" content="([^"]+)"/);
     const medias = [
       hd ? { url: hd, quality: "HD", extension: "mp4", type: "video" as const, data_size: undefined } : null,
       sd ? { url: sd, quality: "SD", extension: "mp4", type: "video" as const, data_size: undefined } : null,
@@ -221,7 +230,8 @@ async function handleFacebook(videoUrl: string) {
       provider: "SELF_HOSTED",
       platform: "Facebook",
       download_supported: true,
-      title: titleMatch ? titleMatch[1] : "Video Found",
+      title: titleMatch ? titleMatch[1].replace(/&amp;/g, "&") : "Video Found",
+      thumbnail: thumbMatch ? thumbMatch[1].replace(/&amp;/g, "&") : undefined,
       medias,
     });
   } catch (error) {

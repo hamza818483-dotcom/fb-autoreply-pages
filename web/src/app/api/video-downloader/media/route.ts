@@ -38,7 +38,7 @@ export async function OPTIONS(request: Request) {
   return new Response(null, { status: 204, headers: { ...corsHeaders(request), "Access-Control-Max-Age": "86400" } });
 }
 
-async function resolveYouTubeMedia(videoUrl: string): Promise<{ url: string; ext: string } | null> {
+async function resolveYouTubeMedia(videoUrl: string, quality?: string | null, type?: string | null): Promise<{ url: string; ext: string } | null> {
   const resolveRes = await fetch("https://ytdownloader.tech/api/resolve", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -48,13 +48,15 @@ async function resolveYouTubeMedia(videoUrl: string): Promise<{ url: string; ext
   if (!resolveRes.ok) return null;
   const data = await resolveRes.json().catch(() => null) as { formats?: Array<{ url?: string; container?: string }>; token?: string } | null;
   if (!data) return null;
-  const best = (data.formats || []).find((f) => f.url);
+  if (type === "audio" && data.token) return { url: `https://ytdownloader.tech/api/mp3?token=${data.token}`, ext: "mp3" };
+  const fmts = (data.formats || []) as Array<{ url?: string; container?: string; quality?: string; qualityLabel?: string; height?: number }>;
+  const best = fmts.find((f) => f.url && quality && (f.qualityLabel === quality || f.quality === quality || `${f.height}p` === quality)) || fmts.find((f) => f.url);
   if (best?.url) return { url: best.url, ext: best.container || "mp4" };
   if (data.token) return { url: `https://ytdownloader.tech/api/file?token=${data.token}`, ext: "mp4" };
   return null;
 }
 
-async function resolveFacebookMedia(videoUrl: string): Promise<{ url: string; ext: string } | null> {
+async function resolveFacebookMedia(videoUrl: string, quality?: string | null): Promise<{ url: string; ext: string } | null> {
   const mobileUrl = videoUrl.replace("www.facebook.com", "m.facebook.com").replace("fb.watch", "m.facebook.com");
   const pageRes = await fetch(mobileUrl, {
     headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0 Mobile Safari/537.36" },
@@ -68,7 +70,7 @@ async function resolveFacebookMedia(videoUrl: string): Promise<{ url: string; ex
   };
   const hd = extract(/"browser_native_hd_url":"([^"]+)"/) || extract(/hd_src:"([^"]+)"/);
   const sd = extract(/"browser_native_sd_url":"([^"]+)"/) || extract(/sd_src:"([^"]+)"/);
-  const picked = hd || sd;
+  const picked = quality === "SD" ? (sd || hd) : (hd || sd);
   return picked ? { url: picked, ext: "mp4" } : null;
 }
 
@@ -88,8 +90,8 @@ export async function GET(request: Request) {
 
   try {
     const selected = isYouTube
-      ? await resolveYouTubeMedia(source.toString())
-      : await resolveFacebookMedia(source.toString());
+      ? await resolveYouTubeMedia(source.toString(), new URL(request.url).searchParams.get("quality"), new URL(request.url).searchParams.get("type"))
+      : await resolveFacebookMedia(source.toString(), new URL(request.url).searchParams.get("quality"));
     if (!selected) return error(request, "The selected download format is no longer available. Fetch the link again.", 404);
 
     const range = request.headers.get("Range");
