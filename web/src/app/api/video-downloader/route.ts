@@ -27,39 +27,6 @@ function extractQuotaHeaders(headers: Headers): Record<string, string> {
   return result;
 }
 
-
-// Transient-failure retry for official APIs only (oEmbed/Data API/Graph/
-// Supabase): network errors, 429 and 5xx get up to 3 attempts with
-// exponential backoff, honouring Retry-After (capped). Permanent 4xx
-// (403 ownership, 404, bad token) are returned immediately.
-async function fetchWithRetry(url: string, init: RequestInit = {}, attempts = 3): Promise<Response> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    try {
-      const res = await fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(20000) });
-      const transient = res.status === 429 || res.status >= 500;
-      if (!transient || attempt === attempts - 1) return res;
-      const retryAfter = Number(res.headers.get("retry-after"));
-      const wait = Number.isFinite(retryAfter) && retryAfter > 0
-        ? Math.min(retryAfter * 1000, 5000)
-        : 600 * 2 ** attempt;
-      await new Promise((r) => setTimeout(r, wait));
-    } catch (error) {
-      lastError = error;
-      if (attempt === attempts - 1) throw error;
-      await new Promise((r) => setTimeout(r, 600 * 2 ** attempt));
-    }
-  }
-  throw lastError;
-}
-function graphErrorMessage(data: Record<string, any>, fallback: string): string {
-  const code = data?.error?.code;
-  if (code === 190) return "Facebook Page token-এর মেয়াদ শেষ — Page আবার connect করে চেষ্টা করুন।";
-  if (code === 200 || code === 10 || code === 294) return "Page token-এ video পড়ার permission নেই — Page reconnect করে permission দিন।";
-  if (code === 4 || code === 17 || code === 32 || code === 613) return "Facebook rate limit — কিছুক্ষণ পরে আবার চেষ্টা করুন।";
-  return data?.error?.message || fallback;
-}
-
 type RapidProvider = { host: string; keys: string[] };
 function parseRapidKeys(raw: string | undefined): string[] {
   return (raw || "").split(",").map((key) => key.trim()).filter(Boolean);
@@ -74,23 +41,19 @@ function getRapidProviders(): RapidProvider[] {
 }
 
 export async function POST(request: Request) {
-  let body: { url?: unknown; mode?: unknown; page_id?: unknown; access_token?: unknown; action?: unknown };
+  let body: { url?: unknown; mode?: unknown };
   try { body = await request.json(); } catch { return json({ error: true, message: "Invalid request body." }, 400); }
-  const isListAction = body.action === "list";
-  if (!isListAction && (typeof body.url !== "string" || body.url.length > 4096)) {
+  if (typeof body.url !== "string" || body.url.length > 4096) {
     return json({ error: true, message: "Please provide a valid video URL." }, 400);
   }
-  if (isListAction && body.mode !== "own") return json({ error: true, message: "List is only available in Own mode." }, 400);
 
   const mode = body.mode === undefined ? "own" : body.mode;
   if (mode !== "own" && mode !== "rapidapi") return json({ error: true, message: "Unknown downloader mode." }, 400);
 
-  let source: URL | null = null;
-  if (!isListAction) {
-    try { source = new URL(body.url as string); } catch { return json({ error: true, message: "The video URL is invalid." }, 400); }
-    if (!["http:", "https:"].includes(source.protocol) || !ALLOWED_HOSTS.has(source.hostname.toLowerCase())) {
-      return json({ error: true, message: "This platform is not supported." }, 400);
-    }
+  let source: URL;
+  try { source = new URL(body.url); } catch { return json({ error: true, message: "The video URL is invalid." }, 400); }
+  if (!["http:", "https:"].includes(source.protocol) || !ALLOWED_HOSTS.has(source.hostname.toLowerCase())) {
+    return json({ error: true, message: "This platform is not supported." }, 400);
   }
 
   if (mode === "rapidapi") {
@@ -112,7 +75,7 @@ export async function POST(request: Request) {
             "X-RapidAPI-Host": host,
             "X-RapidAPI-Key": key,
           },
-          body: JSON.stringify({ url: source!.toString() }),
+          body: JSON.stringify({ url: source.toString() }),
           signal: AbortSignal.timeout(110000),
         });
         const quota = extractQuotaHeaders(upstream.headers);
@@ -143,151 +106,139 @@ export async function POST(request: Request) {
     return json({ error: true, message: "All configured ReditApi keys/providers failed or exhausted quota." }, 502, "RAPIDAPI", lastQuota);
   }
 
-  // ---- Own mode: official access only ---------------------------------
-  // Facebook: the signed-in user's own Page (verified through fb_pages RLS
-  // + Graph `from.id` == page_id) via the official Graph API.
-  // YouTube: ownership verified against OWN_YOUTUBE_CHANNEL_ID through the
-  // official Data API; the file itself is downloaded by the owner in
-  // YouTube Studio / Google Takeout (Data API grants no media download).
-  // Other people's videos are refused in this mode.
-  const host = source ? source.hostname.toLowerCase().replace(/^www\./, "") : "";
+  const host = source.hostname.toLowerCase().replace(/^www\./, "");
   const isYouTube = host.includes("youtube") || host === "youtu.be";
-  const isFacebook = isListAction || host.includes("facebook") || host === "fb.watch";
-  if (!isYouTube && !isFacebook) {
-    return json({ error: true, message: "Own mode শুধু নিজের Facebook Page আর নিজের YouTube Channel-এর video-র জন্য।" }, 400, "OWN_OFFICIAL");
-  }
+  const isFacebook = host.includes("facebook") || host === "fb.watch";
 
-  if (isYouTube && source) {
-    const videoId = extractYouTubeId(source);
-    if (!videoId) return json({ error: true, message: "YouTube video ID বোঝা যায়নি।" }, 400, "OWN_OFFICIAL");
-    let title = "YouTube Video", author: string | undefined, thumbnail: string | undefined;
-    try {
-      const oe = await fetchWithRetry(`https://www.youtube.com/oembed?url=${encodeURIComponent(source.toString())}&format=json`, { signal: AbortSignal.timeout(10000) });
-      if (oe.ok) { const d = await oe.json() as Record<string, unknown>; title = String(d.title || title); author = d.author_name as string; thumbnail = d.thumbnail_url as string; }
-    } catch { /* preview is best-effort */ }
-    const apiKey = process.env.YOUTUBE_API_KEY;
-    const ownChannel = process.env.OWN_YOUTUBE_CHANNEL_ID;
-    let verified = false;
-    if (apiKey && ownChannel) {
-      try {
-        const r = await fetchWithRetry(`https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${videoId}&key=${encodeURIComponent(apiKey)}`, { signal: AbortSignal.timeout(10000) });
-        const d = await r.json() as { items?: Array<{ snippet?: { channelId?: string; title?: string; channelTitle?: string; thumbnails?: { high?: { url?: string } } } }> };
-        const item = d.items?.[0];
-        if (!item) return json({ error: true, message: "Video পাওয়া যায়নি (private/deleted হতে পারে)।" }, 404, "OWN_OFFICIAL");
-        if (item.snippet?.channelId !== ownChannel) {
-          return json({ error: true, message: "এটা আপনার channel-এর video না — Own mode-এ অন্যের video নামানো যাবে না।" }, 403, "OWN_OFFICIAL");
-        }
-        verified = true;
-        title = item.snippet?.title || title; author = item.snippet?.channelTitle || author;
-        thumbnail = item.snippet?.thumbnails?.high?.url || thumbnail;
-      } catch { return json({ error: true, message: "YouTube ownership verify করা যায়নি — network/API সমস্যা হতে পারে, আবার চেষ্টা করুন।", retryable: true }, 502, "OWN_OFFICIAL"); }
-    }
-    return json({
-      error: false, provider: "OWN_OFFICIAL", platform: "YouTube",
-      ownership_verified: verified, download_supported: false,
-      notice: verified
-        ? "Ownership verified ✅ YouTube official download: Studio-তে video-র ⋮ menu → Download (সর্বোচ্চ 720p), original file Google Takeout-এ পাবেন।"
-        : "Ownership verify হয়নি — Cloudflare Pages-এ YOUTUBE_API_KEY + OWN_YOUTUBE_CHANNEL_ID set করলে verify হবে। নিজের video Studio থেকেই download করা যাবে।",
-      title, author, thumbnail, medias: [],
-      actions: [
-        { label: "YouTube Studio-তে খুলুন (Download)", url: `https://studio.youtube.com/video/${videoId}/edit` },
-        { label: "Google Takeout (Original file)", url: "https://takeout.google.com/" },
-        { label: "Video দেখুন", url: `https://www.youtube.com/watch?v=${videoId}` },
-      ],
-    }, 200, "OWN_OFFICIAL");
-  }
+  if (isYouTube) return handleYouTube(source.toString());
+  if (isFacebook) return handleFacebook(source.toString());
 
-  // Facebook own Page
-  const pageId = typeof body.page_id === "string" ? body.page_id : "";
-  const userToken = typeof body.access_token === "string" ? body.access_token : "";
-  if (!pageId) return json({ error: true, message: "আগে উপরে আপনার Facebook Page select করুন।" }, 400, "OWN_OFFICIAL");
-  if (!userToken) return json({ error: true, message: "লগইন প্রয়োজন।" }, 401, "OWN_OFFICIAL");
-  const SB_URL = "https://wbdyjpjbczfunyhhmtry.supabase.co";
-  const SB_PUBLISHABLE = "sb_publishable_aQq0-MD_7-rw8sLgAtbJFw_x49dHVmZ";
-  const ownRes = await fetchWithRetry(
-    `${SB_URL}/rest/v1/fb_pages?page_id=eq.${encodeURIComponent(pageId)}&select=page_id,page_name,page_access_token`,
-    { headers: { apikey: SB_PUBLISHABLE, Authorization: `Bearer ${userToken}` }, signal: AbortSignal.timeout(10000) },
-  ).catch(() => null);
-  const ownRows = ownRes ? await ownRes.json().catch(() => []) : [];
-  if (!ownRes?.ok || !Array.isArray(ownRows) || ownRows.length === 0) {
-    return json({ error: true, message: "এই Page-এর access আপনার account-এ নেই।" }, 403, "OWN_OFFICIAL");
-  }
-  const pageToken = ownRows[0].page_access_token as string;
-  const pageName = (ownRows[0].page_name as string) || "Your Page";
-  const GRAPH = "https://graph.facebook.com/v21.0";
-  const graphGet = async (path: string, fields: string, extra: Record<string,string> = {}) => {
-    const u = new URL(`${GRAPH}/${path}`);
-    u.searchParams.set("fields", fields);
-    for (const [k,val] of Object.entries(extra)) u.searchParams.set(k, val);
-    u.searchParams.set("access_token", pageToken);
-    const r = await fetchWithRetry(u.toString());
-    return { ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) as Record<string, any> };
-  };
-
-  if (isListAction) {
-    const { ok, data } = await graphGet(`${encodeURIComponent(pageId)}/videos`, "id,title,description,picture,length,created_time,permalink_url", { limit: "25" });
-    if (!ok) return json({ error: true, message: graphErrorMessage(data, "Page video list আনা যায়নি। Page token-এর permission check করুন।"), retryable: true }, 502, "OWN_OFFICIAL");
-    const videos = (Array.isArray(data.data) ? data.data : []).map((v: any) => ({
-      id: v.id, title: v.title || v.description || "Untitled video", thumbnail: v.picture,
-      duration: v.length, created_time: v.created_time,
-      url: v.permalink_url ? `https://www.facebook.com${v.permalink_url}` : `https://www.facebook.com/${pageId}/videos/${v.id}/`,
-    }));
-    return json({ error: false, provider: "OWN_OFFICIAL", platform: "Facebook", page_name: pageName, videos }, 200, "OWN_OFFICIAL");
-  }
-
-  const videoId = source ? await extractFacebookVideoId(source) : null;
-  if (!videoId) return json({ error: true, message: "Facebook video ID বোঝা যায়নি — Page-এর video list থেকে বেছে নিন অথবা video link দিন।" }, 400, "OWN_OFFICIAL");
-  const { ok, data: v } = await graphGet(encodeURIComponent(videoId), "id,title,description,source,picture,length,created_time,permalink_url,from{id,name},format");
-  if (!ok) return json({ error: true, message: graphErrorMessage(v, "Graph API থেকে video আনা যায়নি।"), retryable: true }, 502, "OWN_OFFICIAL");
-  if (String(v.from?.id || "") !== String(pageId)) {
-    return json({ error: true, message: "এটা আপনার Page-এর video না — Own mode-এ অন্যের video নামানো যাবে না।" }, 403, "OWN_OFFICIAL");
-  }
-  const formats = Array.isArray(v.format) ? v.format : [];
-  const qualities = formats.map((f: any) => f.filter || (f.height ? `${f.height}p` : null)).filter(Boolean);
-  return json({
-    error: false, provider: "OWN_OFFICIAL", platform: "Facebook",
-    ownership_verified: true, download_supported: Boolean(v.source),
-    notice: v.source ? undefined : "Graph API এই video-র direct source দেয়নি (permission/privacy কারণে হতে পারে) — Meta Business Suite থেকে download করুন।",
-    title: v.title || v.description || "Facebook Video", author: pageName,
-    thumbnail: v.picture, duration: v.length, qualities,
-    medias: v.source ? [{ url: v.source, quality: qualities.length ? `Original (${qualities[qualities.length - 1]})` : "Original", extension: "mp4", type: "video" }] : [],
-    actions: [
-      { label: "Facebook-এ video দেখুন", url: v.permalink_url ? `https://www.facebook.com${v.permalink_url}` : `https://www.facebook.com/${pageId}/videos/${videoId}/` },
-      { label: "Meta Business Suite", url: "https://business.facebook.com/latest/content" },
-    ],
-  }, 200, "OWN_OFFICIAL");
+  return json({ error: true, message: "This platform is not supported in Own mode yet." }, 400);
 }
 
-function extractYouTubeId(u: URL): string | null {
-  if (u.hostname.replace(/^www\./, "") === "youtu.be") return u.pathname.split("/").filter(Boolean)[0] || null;
-  const v = u.searchParams.get("v");
-  if (v && /^[\w-]{11}$/.test(v)) return v;
-  const m = u.pathname.match(/\/(?:shorts|live|embed)\/([\w-]{11})/);
-  return m ? m[1] : null;
-}
-
-async function extractFacebookVideoId(u: URL): Promise<string | null> {
-  const direct = facebookVideoIdFromUrl(u);
-  if (direct) return direct;
-  // fb.watch / share links: follow redirects manually to the canonical URL.
+/* ----------------------------------------------------------------------
+ * YouTube — resolves via the same external resolver pattern Nayan
+ * Downloader's APK uses (ytdownloader.tech: resolve → file/mp3 by token).
+ * ------------------------------------------------------------------- */
+async function handleYouTube(videoUrl: string) {
   try {
-    let current = u.toString();
-    for (let hop = 0; hop < 5; hop++) {
-      const res = await fetch(current, { method: "GET", redirect: "manual", headers: { "User-Agent": "facebookexternalhit/1.1" }, signal: AbortSignal.timeout(10000) });
-      const loc = res.headers.get("location");
-      if (!loc) break;
-      const resolved = new URL(loc, current);
-      const got = facebookVideoIdFromUrl(resolved);
-      if (got) return got;
-      current = resolved.toString();
+    const resolveRes = await fetch("https://ytdownloader.tech/api/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: videoUrl }),
+      signal: AbortSignal.timeout(60000),
+    });
+    const raw = await resolveRes.text();
+    let data: Record<string, unknown>;
+    try { data = JSON.parse(raw); } catch {
+      return json({ error: true, message: "YouTube resolver returned an invalid response." }, 502);
     }
-  } catch { /* fall through */ }
-  return null;
+    if (!resolveRes.ok) {
+      return json({ error: true, message: typeof data.message === "string" ? data.message : "YouTube resolve failed." }, resolveRes.status);
+    }
+
+    const formats = Array.isArray(data.formats) ? data.formats as Array<Record<string, unknown>> : [];
+    const token = typeof data.token === "string" ? data.token : undefined;
+    // APK system: oEmbed for title/author/thumbnail fallback.
+    let oembed: Record<string, unknown> = {};
+    try {
+      const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`, { signal: AbortSignal.timeout(15000) });
+      if (oe.ok) oembed = await oe.json() as Record<string, unknown>;
+    } catch {}
+    const seen = new Set<string>();
+    const medias = formats.map((f) => ({
+      url: typeof f.url === "string" ? f.url : (token ? `https://ytdownloader.tech/api/file?token=${token}` : ""),
+      quality: typeof f.qualityLabel === "string" ? f.qualityLabel : (typeof f.quality === "string" ? f.quality : (typeof f.height === "number" ? `${f.height}p` : "Standard")),
+      extension: typeof f.container === "string" ? f.container : "mp4",
+      type: "video",
+      data_size: typeof f.contentLength === "number" ? f.contentLength : (typeof f.filesize === "number" ? f.filesize : undefined),
+    })).filter((m) => m.url && !seen.has(m.quality + m.extension) && seen.add(m.quality + m.extension))
+      .sort((a, b) => (parseInt(b.quality) || 0) - (parseInt(a.quality) || 0));
+
+    if (token) {
+      medias.push({
+        url: `https://ytdownloader.tech/api/mp3?token=${token}`,
+        quality: "MP3 Audio",
+        extension: "mp3",
+        type: "audio",
+        data_size: undefined,
+      });
+    }
+
+    return json({
+      error: false,
+      provider: "SELF_HOSTED",
+      platform: "YouTube",
+      download_supported: true,
+      title: typeof data.title === "string" ? data.title : (typeof oembed.title === "string" ? oembed.title : "Video Found"),
+      author: typeof data.author === "string" ? data.author : (typeof oembed.author_name === "string" ? oembed.author_name : undefined),
+      thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : (typeof oembed.thumbnail_url === "string" ? oembed.thumbnail_url : undefined),
+      duration: typeof data.duration === "number" ? data.duration : undefined,
+      medias,
+    });
+  } catch (error) {
+    const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    return json({
+      error: true,
+      message: timedOut ? "YouTube resolver timed out." : "Could not connect to the YouTube resolver.",
+    }, 502);
+  }
 }
 
-function facebookVideoIdFromUrl(u: URL): string | null {
-  const v = u.searchParams.get("v");
-  if (v && /^\d+$/.test(v)) return v;
-  const m = u.pathname.match(/\/(?:videos|reel|reels)\/(?:[^/]+\/)?(\d+)/);
-  return m ? m[1] : null;
+/* ----------------------------------------------------------------------
+ * Facebook — scrapes the public mobile video page for the embedded
+ * playable mp4 URLs, same technique Nayan Downloader's APK uses
+ * (browser_native_hd_url / browser_native_sd_url or hd_src / sd_src).
+ * ------------------------------------------------------------------- */
+async function handleFacebook(videoUrl: string) {
+  try {
+    const mobileUrl = videoUrl.replace("www.facebook.com", "m.facebook.com").replace("fb.watch", "m.facebook.com");
+    const pageRes = await fetch(mobileUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0 Mobile Safari/537.36",
+      },
+      signal: AbortSignal.timeout(60000),
+      redirect: "follow",
+    });
+    const html = await pageRes.text();
+
+    const extract = (pattern: RegExp) => {
+      const m = html.match(pattern);
+      if (!m) return null;
+      try { return JSON.parse(`"${m[1].replace(/"/g, '\\"')}"`).replace(/&amp;/g, "&"); }
+      catch { return m[1].replace(/\\\//g, "/").replace(/&amp;/g, "&"); }
+    };
+    const hd = extract(/"browser_native_hd_url":"([^"]+)"/) || extract(/"playable_url_quality_hd":"([^"]+)"/) || extract(/hd_src:"([^"]+)"/);
+    const sd = extract(/"browser_native_sd_url":"([^"]+)"/) || extract(/"playable_url":"([^"]+)"/) || extract(/sd_src:"([^"]+)"/);
+
+    if (!hd && !sd) {
+      return json({
+        error: true,
+        message: "Could not extract this Facebook video — the link may be private, a Reel, or Facebook changed its page structure.",
+      }, 422);
+    }
+
+    const titleMatch = html.match(/property="og:title" content="([^"]+)"/) || html.match(/<title>(.*?)<\/title>/);
+    const thumbMatch = html.match(/property="og:image" content="([^"]+)"/);
+    const medias = [
+      hd ? { url: hd, quality: "HD", extension: "mp4", type: "video" as const, data_size: undefined } : null,
+      sd ? { url: sd, quality: "SD", extension: "mp4", type: "video" as const, data_size: undefined } : null,
+    ].filter(Boolean);
+
+    return json({
+      error: false,
+      provider: "SELF_HOSTED",
+      platform: "Facebook",
+      download_supported: true,
+      title: titleMatch ? titleMatch[1].replace(/&amp;/g, "&") : "Video Found",
+      thumbnail: thumbMatch ? thumbMatch[1].replace(/&amp;/g, "&") : undefined,
+      medias,
+    });
+  } catch (error) {
+    const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    return json({
+      error: true,
+      message: timedOut ? "Facebook page fetch timed out." : "Could not fetch the Facebook video page.",
+    }, 502);
+  }
 }
