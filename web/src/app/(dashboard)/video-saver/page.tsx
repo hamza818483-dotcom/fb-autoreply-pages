@@ -1304,6 +1304,33 @@ function CutterTab() {
     setHistory([]);
   }
 
+  function seekPreview(seconds: number) {
+    if (videoRef.current) videoRef.current.currentTime = Math.max(0, Math.min(seconds, duration || seconds));
+  }
+  function setStartSmooth(seconds: number) {
+    const endSec = toSeconds(end) ?? duration;
+    const clamped = Math.max(0, Math.min(seconds, Math.max(0, endSec - 0.5)));
+    setStart(toHMS(clamped));
+    seekPreview(clamped);
+  }
+  function setEndSmooth(seconds: number) {
+    const startSec = toSeconds(start) ?? 0;
+    const clamped = Math.min(duration || seconds, Math.max(seconds, startSec + 0.5));
+    setEnd(toHMS(clamped));
+    seekPreview(clamped);
+  }
+  function playSegment() {
+    const v = videoRef.current;
+    if (!v) return;
+    v.currentTime = toSeconds(start) ?? 0;
+    void v.play();
+    const endSec = toSeconds(end) ?? duration;
+    const stop = () => {
+      if (v.currentTime >= endSec) { v.pause(); v.removeEventListener("timeupdate", stop); }
+    };
+    v.addEventListener("timeupdate", stop);
+  }
+
   const startPct = duration ? (Math.min(toSeconds(start) ?? 0, duration) / duration) * 100 : 0;
   const endPct = duration ? (Math.min(toSeconds(end) ?? duration, duration) / duration) * 100 : 100;
   const clipSeconds = (toSeconds(end) ?? 0) - (toSeconds(start) ?? 0);
@@ -1367,11 +1394,17 @@ function CutterTab() {
                     <input
                       type="range"
                       min={0}
-                      max={Math.floor(duration)}
+                      max={duration}
+                      step={0.1}
                       value={toSeconds(start) ?? 0}
-                      onChange={(e) => setStart(toHMS(Number(e.target.value)))}
-                      className="w-full mt-2"
+                      onChange={(e) => setStartSmooth(Number(e.target.value))}
+                      className="w-full mt-2 accent-primary"
                     />
+                    <div className="flex gap-1.5 mt-1.5">
+                      <Button type="button" size="sm" variant="secondary" onClick={() => setStartSmooth((toSeconds(start) ?? 0) - 5)}>-5s</Button>
+                      <Button type="button" size="sm" variant="secondary" onClick={() => setStartSmooth(videoRef.current?.currentTime ?? 0)}>এখনকার সময়</Button>
+                      <Button type="button" size="sm" variant="secondary" onClick={() => setStartSmooth((toSeconds(start) ?? 0) + 5)}>+5s</Button>
+                    </div>
                   </div>
                   <div>
                     <Label>End Time (HH:MM:SS)</Label>
@@ -1379,16 +1412,27 @@ function CutterTab() {
                     <input
                       type="range"
                       min={0}
-                      max={Math.floor(duration)}
-                      value={toSeconds(end) ?? Math.floor(duration)}
-                      onChange={(e) => setEnd(toHMS(Number(e.target.value)))}
-                      className="w-full mt-2"
+                      max={duration}
+                      step={0.1}
+                      value={toSeconds(end) ?? duration}
+                      onChange={(e) => setEndSmooth(Number(e.target.value))}
+                      className="w-full mt-2 accent-primary"
                     />
+                    <div className="flex gap-1.5 mt-1.5">
+                      <Button type="button" size="sm" variant="secondary" onClick={() => setEndSmooth((toSeconds(end) ?? duration) - 5)}>-5s</Button>
+                      <Button type="button" size="sm" variant="secondary" onClick={() => setEndSmooth(videoRef.current?.currentTime ?? duration)}>এখনকার সময়</Button>
+                      <Button type="button" size="sm" variant="secondary" onClick={() => setEndSmooth((toSeconds(end) ?? duration) + 5)}>+5s</Button>
+                    </div>
                   </div>
                 </div>
-                <p className="text-[13px] text-muted-foreground mt-2">
-                  সিলেক্টেড ক্লিপ দৈর্ঘ্য: <span className="font-semibold text-foreground">{clipSeconds > 0 ? toHMS(clipSeconds) : "00:00:00"}</span>
-                </p>
+                <div className="flex items-center justify-between gap-2 mt-2">
+                  <p className="text-[13px] text-muted-foreground">
+                    সিলেক্টেড ক্লিপ দৈর্ঘ্য: <span className="font-semibold text-foreground">{clipSeconds > 0 ? toHMS(clipSeconds) : "00:00:00"}</span>
+                  </p>
+                  <Button type="button" size="sm" variant="secondary" onClick={playSegment}>
+                    <PlayCircle size={15} /> সিলেক্টেড অংশ দেখুন
+                  </Button>
+                </div>
               </div>
             )}
 
