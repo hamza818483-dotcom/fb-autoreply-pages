@@ -122,7 +122,7 @@ type HistoryItem = {
   id: string;
   name: string;
   platform: Platform;
-  status: "ready" | "unsupported" | "error";
+  status: "ready" | "unsupported" | "error" | "downloaded";
   at: number;
   // সফল fetch হলে মূল URL আর পুরো result (medias সহ) সংরক্ষণ করা হয়, যাতে
   // Download History থেকে ক্লিক করে আবার দেখা/ডাউনলোড করা যায়, আগে পেজ না
@@ -194,7 +194,7 @@ function pushHistory(key: string, item: HistoryItem) {
  * Tabs shell
  * ------------------------------------------------------------------- */
 
-type Tab = "saver" | "cutter";
+type Tab = "saver" | "downloads" | "cutter";
 
 export default function VideoSaverPage() {
   const { profile } = useAuth();
@@ -225,6 +225,14 @@ export default function VideoSaverPage() {
           <Download size={15} /> ভিডিও সেভার
         </button>
         <button
+          onClick={() => setTab("downloads")}
+          className={`flex-1 min-w-0 h-9 rounded-lg px-1 text-center text-[13px] font-semibold flex items-center justify-center gap-1.5 transition-all ${
+            tab === "downloads" ? "bg-card shadow-sm text-foreground" : "text-muted-foreground"
+          }`}
+        >
+          <Download size={15} /> Downloads
+        </button>
+        <button
           onClick={() => setTab("cutter")}
           className={`flex-1 min-w-0 h-9 rounded-lg px-1 text-center text-[13px] font-semibold flex items-center justify-center gap-1.5 transition-all ${
             tab === "cutter" ? "bg-card shadow-sm text-foreground" : "text-muted-foreground"
@@ -234,7 +242,7 @@ export default function VideoSaverPage() {
         </button>
       </div>
 
-      {tab === "saver" ? <SaverTab /> : <CutterTab />}
+      {tab === "saver" ? <SaverTab /> : tab === "downloads" ? <DownloadsTab /> : <CutterTab />}
     </div>
   );
 }
@@ -523,8 +531,18 @@ function SaverTab() {
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       }
+      const doneName = job.filename;
       downloadRef.current = null;
       setDownloadState(null);
+      setHistory(pushHistory(SAVER_HISTORY_KEY, {
+        id: crypto.randomUUID(),
+        name: doneName,
+        platform: detectPlatform(url.trim()),
+        status: "downloaded",
+        at: Date.now(),
+        originalUrl: url.trim(),
+        result: result || undefined,
+      }));
     } catch (e) {
       if (job.cancelled) {
         downloadRef.current = null;
@@ -923,6 +941,56 @@ function toHMS(totalSeconds: number) {
 }
 
 const MAX_CLIP_SOURCE_MB = 300; // soft warning threshold for in-browser processing
+
+/* ----------------------------------------------------------------------
+ * Downloads tab: completed downloads accumulate here (APK Downloads tab)
+ * ------------------------------------------------------------------- */
+
+function DownloadsTab() {
+  const [items, setItems] = React.useState<HistoryItem[]>([]);
+  React.useEffect(() => { setItems(loadHistory(SAVER_HISTORY_KEY)); }, []);
+  const downloaded = items.filter((h) => h.status === "downloaded" || h.status === "ready");
+  function clearAll() {
+    window.localStorage.removeItem(SAVER_HISTORY_KEY);
+    setItems([]);
+  }
+  return (
+    <Card className="w-full min-w-0 max-w-full overflow-hidden">
+      <CardHeader>
+        <div className="flex items-center justify-between gap-3">
+          <CardTitle>Downloads</CardTitle>
+          {downloaded.length > 0 && (
+            <button type="button" onClick={clearAll} className="text-[12px] font-semibold text-muted-foreground hover:text-foreground">Clear</button>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {downloaded.length === 0 && (
+          <p className="text-[13px] text-muted-foreground">এখনো কোনো download হয়নি। Video Saver থেকে download করলে এখানে জমা থাকবে।</p>
+        )}
+        {downloaded.map((h) => (
+          <div key={h.id} className="flex items-center gap-3 border border-border rounded-xl px-3 py-2.5">
+            {h.result?.thumbnail ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={h.result.thumbnail} alt="" className="h-11 w-16 shrink-0 rounded-lg object-cover" />
+            ) : (
+              <FileVideo size={20} className="shrink-0 text-muted-foreground" />
+            )}
+            <div className="flex-1 min-w-0">
+              <p className="truncate text-[13px] font-semibold">{h.name}</p>
+              <p className="text-[11px] text-muted-foreground">
+                {PLATFORM_META[h.platform]?.label || h.platform} · {new Date(h.at).toLocaleString()} · {h.status === "downloaded" ? "Downloaded" : "Ready"}
+              </p>
+            </div>
+            {h.originalUrl && (
+              <a href={h.originalUrl} target="_blank" rel="noreferrer" className="shrink-0 text-[12px] font-semibold text-primary hover:underline">Link</a>
+            )}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
 
 function CutterTab() {
   const videoRef = React.useRef<HTMLVideoElement>(null);
