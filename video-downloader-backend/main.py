@@ -13,6 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from yt_dlp.utils import DownloadError
 
 import remote_config
+import external_resolver
 from retry_extract import extract_with_retry
 
 logger = logging.getLogger("video_extractor")
@@ -217,8 +218,25 @@ def _extract_video_info_once(source_url: str, extra_extractor_args: dict | None 
 
 def extract_video_info(source_url: str):
     """Public entry point: runs _extract_video_info_once with remote-config
-    driven retry + per-platform fallback extractor args."""
-    return extract_with_retry(source_url, _extract_video_info_once)
+    driven retry + per-platform fallback extractor args. If local (yt-dlp)
+    extraction still fails after retries, and the URL looks like YouTube,
+    try the Nayan-style external resolver as a last resort (only active
+    when remote_config supplies a "resolvers.youtube.base_url")."""
+    try:
+        return extract_with_retry(source_url, _extract_video_info_once)
+    except (DownloadError, HTTPException) as exc:
+        url_lower = source_url.lower()
+        is_youtube = "youtube" in url_lower or "youtu.be" in url_lower
+        if not is_youtube:
+            raise
+        try:
+            fallback = external_resolver.resolve_youtube(source_url)
+        except Exception:  # noqa: BLE001 - external resolver is best-effort only
+            raise exc
+        if not fallback:
+            raise exc
+        logger.info("Local extraction failed; served result via external_resolver fallback.")
+        return fallback
 
 
 @app.api_route("/", methods=["GET", "HEAD"])

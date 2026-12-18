@@ -51,6 +51,7 @@ DEFAULT_CONFIG = {
         "pinterest": True,
     },
     "extra_allowed_domains": [],  # additive only; still validated normally
+    "resolvers": {},  # optional per-platform external resolver config (Nayan-style fallback)
     "updated_at": None,
 }
 
@@ -104,6 +105,23 @@ def _merge_safe(remote: dict) -> dict:
             if isinstance(item, str) and 1 <= len(item) <= 255 and "/" not in item:
                 cleaned.append(item.lower().strip())
         merged["extra_allowed_domains"] = cleaned[:20]
+
+    resolvers = remote.get("resolvers")
+    if isinstance(resolvers, dict):
+        cleaned_resolvers = {}
+        for platform, entry in resolvers.items():
+            if not isinstance(platform, str) or not isinstance(entry, dict):
+                continue
+            base_url = entry.get("base_url")
+            if not isinstance(base_url, str) or not base_url.startswith("https://"):
+                continue  # only accept https base URLs, never http or non-string
+            cleaned_entry = {"base_url": base_url}
+            for key in ("resolve_path", "file_path", "mp3_path"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.startswith("/") and len(value) <= 100:
+                    cleaned_entry[key] = value
+            cleaned_resolvers[platform.lower()[:30]] = cleaned_entry
+        merged["resolvers"] = cleaned_resolvers
 
     merged["updated_at"] = remote.get("updated_at") if isinstance(remote.get("updated_at"), str) else None
     return merged
