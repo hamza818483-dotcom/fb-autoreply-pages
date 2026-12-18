@@ -10,6 +10,27 @@ const ALLOWED_HOSTS = new Set([
   "pinterest.com", "www.pinterest.com", "pin.it",
 ]);
 
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+async function fetchWithRetry(url: string, init: RequestInit, attempts = 3): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (![502, 503, 504].includes(res.status) || attempt === attempts) return res;
+      const retryAfter = Number(res.headers.get("retry-after") || 0);
+      await res.body?.cancel().catch(() => undefined);
+      await sleep(Math.min(retryAfter > 0 ? retryAfter * 1000 : 600 * 2 ** (attempt - 1), 5000));
+    } catch (error) {
+      lastError = error;
+      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      if (timedOut || attempt === attempts) throw error;
+      await sleep(600 * 2 ** (attempt - 1));
+    }
+  }
+  throw lastError;
+}
+
 function allowedOrigin(request: Request): string | null {
   const origin = request.headers.get("Origin");
   if (!origin) return null;
@@ -28,7 +49,7 @@ function corsHeaders(request: Request): Record<string, string> {
   } : {};
 }
 function error(request: Request, message: string, status = 400) {
-  return new Response(JSON.stringify({ error: true, message }), {
+  return new Response(JSON.stringify({ error: true, message, retryable: status >= 500 }), {
     status,
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...corsHeaders(request) },
   });
@@ -54,7 +75,7 @@ export async function GET(request: Request) {
   try {
     const endpoint = new URL("/extract", backend);
     endpoint.searchParams.set("url", source.toString());
-    const lookup = await fetch(endpoint.toString(), {
+    const lookup = await fetchWithRetry(endpoint.toString(), {
       headers: { "x-api-key": apiKey, "Accept": "application/json" },
       signal: AbortSignal.timeout(110000),
     });
@@ -87,9 +108,9 @@ export async function GET(request: Request) {
       const ifRange = request.headers.get("If-Range");
       if (ifRange) upstreamHeaders.set("If-Range", ifRange);
     }
-    const media = await fetch(selected.url, { headers: upstreamHeaders, redirect: "follow" });
+    const media = await fetchWithRetry(selected.url, { headers: upstreamHeaders, redirect: "follow" });
     if (!(media.ok || media.status === 206) || !media.body) {
-      return error(request, `Media host returned HTTP ${media.status}.`, 502);
+      return error(request, `Media host returned HTTP ${media.status}. Please retry; if it keeps failing, fetch the link again.`, 502);
     }
 
     const extension = (selected.ext || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";

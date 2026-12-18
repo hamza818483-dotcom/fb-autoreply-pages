@@ -19,6 +19,9 @@ import {
   Music2,
   FileVideo,
   Trash2,
+  Pause,
+  Play,
+  RotateCcw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -291,6 +294,54 @@ async function forceDownload(url: string, filename: string) {
   }
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function friendlyFetchError(status: number, message?: string) {
+  if (status === 429) return "অনেক বেশি request হয়েছে / quota শেষ হতে পারে। একটু পরে আবার চেষ্টা করুন।";
+  if (status === 401 || status === 403) return message || "Permission/token সমস্যার কারণে ভিডিও আনা যায়নি।";
+  if (status === 404) return message || "ভিডিওটি পাওয়া যায়নি — link ঠিক আছে কিনা দেখুন।";
+  if (status >= 500) return message || "Server সাময়িকভাবে সাড়া দিচ্ছে না। আবার চেষ্টা করুন।";
+  return message || `ভিডিও আনা যায়নি (HTTP ${status})।`;
+}
+
+async function fetchVideoInfoWithRetry(
+  body: { url: string; mode: "rapidapi" | "own" },
+  onRetry: (attempt: number) => void,
+  onQuota: (headers: Headers) => void,
+) {
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch("/api/video-downloader", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      onQuota(res.headers);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && !data.error) return data;
+      const retryable = data.retryable === true || [502, 503, 504].includes(res.status);
+      lastError = new Error(friendlyFetchError(res.status, data.message));
+      if (!retryable || attempt === 3) throw lastError;
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error("Network সমস্যা হয়েছে।");
+      const permanent = /Permission|quota|পাওয়া যায়নি|সঠিক|supported/i.test(lastError.message);
+      if (permanent || attempt === 3) throw lastError;
+    }
+    onRetry(attempt + 1);
+    await sleep(700 * 2 ** (attempt - 1));
+  }
+  throw lastError || new Error("ভিডিও আনা যায়নি।");
+}
+
+type ManagedDownload = {
+  idx: number;
+  received: number;
+  total: number | null;
+  status: "downloading" | "paused" | "error";
+  message?: string;
+};
+
 function SaverTab() {
   const [url, setUrl] = React.useState("");
   const [mode, setMode] = React.useState<"rapidapi" | "own">("rapidapi");
@@ -298,6 +349,19 @@ function SaverTab() {
   const [errorMsg, setErrorMsg] = React.useState("");
   const [result, setResult] = React.useState<DownloaderResult | null>(null);
   const [downloadingIdx, setDownloadingIdx] = React.useState<number | null>(null);
+  const [retryNotice, setRetryNotice] = React.useState("");
+  const [downloadState, setDownloadState] = React.useState<ManagedDownload | null>(null);
+  const downloadRef = React.useRef<{
+    controller: AbortController | null;
+    chunks: Uint8Array[];
+    received: number;
+    total: number | null;
+    media: DownloaderMedia;
+    idx: number;
+    filename: string;
+    paused: boolean;
+    cancelled: boolean;
+  } | null>(null);
   const [thumbQuality, setThumbQuality] = React.useState("maxresdefault");
   const [history, setHistory] = React.useState<HistoryItem[]>([]);
   const [quota, setQuota] = React.useState<RapidApiQuota | null>(null);
@@ -319,22 +383,21 @@ function SaverTab() {
       return;
     }
     setErrorMsg("");
+    setRetryNotice("");
     setResult(null);
     setLoading(true);
     try {
-      const res = await fetch("/api/video-downloader", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: trimmed, mode }),
-      });
-      const parsedQuota = parseQuotaFromHeaders(res.headers);
-      if (parsedQuota) {
-        setQuota(parsedQuota);
-        saveQuota(parsedQuota);
-      }
-      if (!res.ok) throw new Error("Network response was not ok");
-      const data = await res.json();
-      if (data.error) throw new Error(data.message || "Failed to fetch video");
+      const data = await fetchVideoInfoWithRetry(
+        { url: trimmed, mode },
+        (attempt) => setRetryNotice(`আবার চেষ্টা হচ্ছে (${attempt}/3)...`),
+        (headers) => {
+          const parsedQuota = parseQuotaFromHeaders(headers);
+          if (parsedQuota) {
+            setQuota(parsedQuota);
+            saveQuota(parsedQuota);
+          }
+        },
+      );
       setResult(data);
       const h = pushHistory(SAVER_HISTORY_KEY, {
         id: crypto.randomUUID(),
@@ -360,16 +423,101 @@ function SaverTab() {
       setHistory(h);
     } finally {
       setLoading(false);
+      setRetryNotice("");
     }
   }
 
-  async function handleMediaDownload(media: DownloaderMedia, idx: number) {
-    setDownloadingIdx(idx);
+  async function runManagedDownload() {
+    const job = downloadRef.current;
+    if (!job) return;
+    job.paused = false;
+    job.cancelled = false;
+    const controller = new AbortController();
+    job.controller = controller;
+    setDownloadingIdx(job.idx);
+    setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "downloading" });
     try {
-      await forceDownload(media.url, `${result?.title || "video"}.${media.extension}`);
+      const headers: Record<string, string> = {};
+      if (job.received > 0) headers.Range = `bytes=${job.received}-`;
+      const res = await fetch(job.media.url, { headers, signal: controller.signal });
+      if (!res.ok && res.status !== 206) {
+        throw new Error(friendlyFetchError(res.status, `Download server HTTP ${res.status} দিয়েছে।`));
+      }
+      if (job.received > 0 && res.status === 200) {
+        // Host Range ignore করেছে — file নষ্ট না করে পরিষ্কার restart.
+        job.chunks = [];
+        job.received = 0;
+      }
+      const rangeTotal = res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1];
+      const length = Number(res.headers.get("content-length") || 0);
+      job.total = rangeTotal ? Number(rangeTotal) : length ? job.received + length : job.media.data_size || job.total;
+      if (!res.body) throw new Error("Download stream পাওয়া যায়নি।");
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          job.chunks.push(value);
+          job.received += value.byteLength;
+          setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "downloading" });
+        }
+      }
+      const blob = new Blob(job.chunks as BlobPart[], { type: res.headers.get("content-type") || "application/octet-stream" });
+      if (!(await saveVideoFromBlob(blob, job.filename))) {
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = job.filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      }
+      downloadRef.current = null;
+      setDownloadState(null);
+    } catch (e) {
+      if (job.cancelled) {
+        downloadRef.current = null;
+        setDownloadState(null);
+      } else if (job.paused || (e instanceof Error && e.name === "AbortError")) {
+        setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "paused", message: "Paused — Resume চাপলে এখান থেকেই আবার শুরু হবে (host Range support করলে)।" });
+      } else if (job.received === 0) {
+        // CORS/network-এ streaming না হলে আগের মতো নতুন tab fallback.
+        setDownloadState({ idx: job.idx, received: 0, total: job.total, status: "error", message: "Browser থেকে সরাসরি download আটকেছে (CORS/network)। নতুন tab-এ খুলে দেওয়া হলো — ওখান থেকে save করুন।" });
+        window.open(job.media.url, "_blank");
+        downloadRef.current = null;
+      } else {
+        setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "error", message: (e instanceof Error ? e.message : "Download মাঝপথে থেমেছে।") + " Resume চাপলে আবার চেষ্টা হবে।" });
+      }
     } finally {
+      if (downloadRef.current) downloadRef.current.controller = null;
       setDownloadingIdx(null);
     }
+  }
+
+  function handleMediaDownload(media: DownloaderMedia, idx: number) {
+    if (saveVideoFromUrl(media.url, `${result?.title || "video"}.${media.extension}`)) return;
+    downloadRef.current = {
+      controller: null, chunks: [], received: 0, total: media.data_size || null,
+      media, idx, filename: `${result?.title || "video"}.${media.extension}`,
+      paused: false, cancelled: false,
+    };
+    void runManagedDownload();
+  }
+
+  function pauseDownload() {
+    const job = downloadRef.current;
+    if (!job) return;
+    job.paused = true;
+    job.controller?.abort();
+  }
+
+  function cancelDownload() {
+    const job = downloadRef.current;
+    if (!job) { setDownloadState(null); return; }
+    job.cancelled = true;
+    job.controller?.abort();
+    if (!job.controller) { downloadRef.current = null; setDownloadState(null); }
   }
 
   // Download History-তে থাকা পুরনো একটা আইটেমে ক্লিক করলে সেই সময়ের result
@@ -424,6 +572,11 @@ function SaverTab() {
             </Button>
           </div>
 
+          {retryNotice && (
+            <div className="flex items-center gap-2 text-[13px] text-muted-foreground bg-muted/40 border rounded-xl px-3.5 py-2.5">
+              <Loader2 size={15} className="animate-spin shrink-0" /> {retryNotice}
+            </div>
+          )}
           {errorMsg && (
             <div className="flex w-full min-w-0 max-w-full items-start gap-2 overflow-hidden text-[13px] text-destructive bg-destructive/10 border border-destructive/20 rounded-xl px-3.5 py-3">
               <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -496,8 +649,8 @@ function SaverTab() {
                 </div>
               ) : result.medias && result.medias.length > 0 ? (
                 result.medias.map((media, idx) => (
+                  <React.Fragment key={idx}>
                   <div
-                    key={idx}
                     className="flex w-full min-w-0 max-w-full items-center justify-between gap-2.5 overflow-hidden border border-border rounded-xl px-3.5 py-2.5"
                   >
                     <div className="min-w-0 flex-1 overflow-hidden">
@@ -511,7 +664,7 @@ function SaverTab() {
                       size="sm"
                       className="shrink-0"
                       onClick={() => handleMediaDownload(media, idx)}
-                      disabled={downloadingIdx === idx}
+                      disabled={downloadingIdx !== null || downloadState?.status === "paused"}
                     >
                       {downloadingIdx === idx ? (
                         <Loader2 size={14} className="animate-spin" />
@@ -521,6 +674,31 @@ function SaverTab() {
                       Download
                     </Button>
                   </div>
+                  {downloadState?.idx === idx && (
+                    <div className="border border-border rounded-xl px-3.5 py-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span>{formatFileSize(downloadState.received)}{downloadState.total ? ` / ${formatFileSize(downloadState.total)}` : ""}</span>
+                        <span>{downloadState.total ? `${Math.min(100, Math.round((downloadState.received / downloadState.total) * 100))}%` : downloadState.status}</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-muted overflow-hidden">
+                        <div className="h-full bg-primary transition-all" style={{ width: downloadState.total ? `${Math.min(100, (downloadState.received / downloadState.total) * 100)}%` : "15%" }} />
+                      </div>
+                      {downloadState.message && <p className="text-xs text-muted-foreground break-words">{downloadState.message}</p>}
+                      <div className="flex flex-wrap gap-2">
+                        {downloadState.status === "downloading" && (
+                          <Button type="button" size="sm" variant="secondary" onClick={pauseDownload}><Pause size={14} /> Pause</Button>
+                        )}
+                        {(downloadState.status === "paused" || downloadState.status === "error") && downloadRef.current && (
+                          <Button type="button" size="sm" variant="secondary" onClick={() => void runManagedDownload()}><Play size={14} /> Resume</Button>
+                        )}
+                        {downloadState.status === "error" && !downloadRef.current && (
+                          <Button type="button" size="sm" variant="secondary" onClick={() => handleMediaDownload(media, idx)}><RotateCcw size={14} /> আবার চেষ্টা</Button>
+                        )}
+                        <Button type="button" size="sm" variant="ghost" onClick={cancelDownload}><X size={14} /> Cancel</Button>
+                      </div>
+                    </div>
+                  )}
+                  </React.Fragment>
                 ))
               ) : (
                 <p className="text-[13px] text-muted-foreground text-center py-3">

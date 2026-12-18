@@ -27,6 +27,27 @@ function extractQuotaHeaders(headers: Headers): Record<string, string> {
   return result;
 }
 
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+async function fetchWithRetry(url: string, init: RequestInit, attempts = 3): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (![502, 503, 504].includes(res.status) || attempt === attempts) return res;
+      const retryAfter = Number(res.headers.get("retry-after") || 0);
+      await res.body?.cancel().catch(() => undefined);
+      await sleep(Math.min(retryAfter > 0 ? retryAfter * 1000 : 600 * 2 ** (attempt - 1), 5000));
+    } catch (error) {
+      lastError = error;
+      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      if (timedOut || attempt === attempts) throw error;
+      await sleep(600 * 2 ** (attempt - 1));
+    }
+  }
+  throw lastError;
+}
+
 type RapidProvider = { host: string; keys: string[] };
 function parseRapidKeys(raw: string | undefined): string[] {
   return (raw || "").split(",").map((key) => key.trim()).filter(Boolean);
@@ -113,7 +134,7 @@ export async function POST(request: Request) {
   try {
     const endpoint = new URL("/extract", backend);
     endpoint.searchParams.set("url", source.toString());
-    const upstream = await fetch(endpoint.toString(), {
+    const upstream = await fetchWithRetry(endpoint.toString(), {
       headers: { "x-api-key": apiKey, "Accept": "application/json" },
       signal: AbortSignal.timeout(110000),
     });
@@ -177,7 +198,7 @@ export async function POST(request: Request) {
     const cause = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "Unknown network error";
     return json({
       error: true,
-      message: timedOut ? "The video service took too long to respond." : "Could not connect to the video service.",
+      message: timedOut ? "The video service took too long to respond. Please retry." : "Could not connect to the video service. Please retry.", retryable: true,
       diagnostic: {
         code: timedOut ? "RENDER_REQUEST_TIMEOUT" : "RENDER_CONNECTION_FAILED",
         stage: "Cloudflare → Render connection",
