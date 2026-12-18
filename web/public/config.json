@@ -50,5 +50,10 @@
       "mp3_path": "/api/mp3"
     }
   },
-  "updated_at": "2026-12-18-nayan-apk-system"
+  "updated_at": "2026-12-18-nayan-apk-system-v2",
+  "announcement": {
+    "active": false,
+    "title": "",
+    "message": ""
+  }
 }

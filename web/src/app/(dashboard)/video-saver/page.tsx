@@ -373,11 +373,26 @@ function SaverTab() {
   const [thumbQuality, setThumbQuality] = React.useState("maxresdefault");
   const [history, setHistory] = React.useState<HistoryItem[]>([]);
   const [quota, setQuota] = React.useState<RapidApiQuota | null>(null);
+  const [remoteNotice, setRemoteNotice] = React.useState("");
+  const [selectedImages, setSelectedImages] = React.useState<Set<number>>(new Set());
+  const [historyFilter, setHistoryFilter] = React.useState<"all" | "videos" | "pictures" | "audios">("all");
 
   React.useEffect(() => {
     setHistory(loadHistory(SAVER_HISTORY_KEY));
     setQuota(loadQuota());
+    // APK remote-config announcement/maintenance banner equivalent.
+    fetch("/config.json")
+      .then((r) => r.json())
+      .then((cfg) => {
+        if (cfg?.maintenance?.active) setRemoteNotice(cfg.maintenance.message || "Maintenance cholche, kichukhon por try korun.");
+        else if (cfg?.announcement?.active) setRemoteNotice(cfg.announcement.message || cfg.announcement.title || "");
+      })
+      .catch(() => {});
   }, []);
+
+  React.useEffect(() => {
+    setSelectedImages(new Set((result?.images || []).map((_, i) => i)));
+  }, [result]);
 
   // APK-style prefetch: as soon as a valid link is pasted, resolve it in
   // the background (single-entry cache, like prefetchYouTube) so tapping
@@ -577,6 +592,11 @@ function SaverTab() {
           <CardDescription className="min-w-0 break-words">
             Facebook, YouTube, Instagram, TikTok, TeraBox সহ supported public video link পেস্ট করুন — APK-র মতো High/Low, YouTube quality/MP3 অপশন পাবেন।
           </CardDescription>
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {["Facebook", "YouTube", "Instagram", "TikTok", "TeraBox", "Threads", "Likee", "X", "Pinterest"].map((name) => (
+              <span key={name} className="text-[11px] font-semibold border border-border rounded-full px-2 py-0.5 text-muted-foreground">{name}</span>
+            ))}
+          </div>
         </CardHeader>
         <CardContent className="w-full min-w-0 max-w-full space-y-3">
           <div className="space-y-1.5">
@@ -592,7 +612,14 @@ function SaverTab() {
               <option value="rapidapi">ReditApi (RapidAPI)</option>
             </select>
           </div>
+          {remoteNotice && (
+            <div className="text-[13px] text-warning bg-warning/10 border border-warning/20 rounded-xl px-3.5 py-2.5 break-words">{remoteNotice}</div>
+          )}
           <div className="flex w-full min-w-0 max-w-full gap-2">
+            <Button type="button" variant="secondary" className="shrink-0"
+              onClick={async () => { try { setUrl(await navigator.clipboard.readText()); } catch {} }}>
+              Paste
+            </Button>
             <Input
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -647,12 +674,54 @@ function SaverTab() {
               />
             )}
 
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" size="sm" variant="secondary"
+                onClick={() => void navigator.clipboard?.writeText(result.title || "")}>
+                Copy Title
+              </Button>
+              {result.thumbnail && (
+                <Button type="button" size="sm" variant="secondary"
+                  onClick={() => forceDownload(result.thumbnail as string, `${result.title || "thumbnail"}.jpg`)}>
+                  <Download size={14} /> Thumbnail
+                </Button>
+              )}
+              {typeof result.duration === "number" && result.duration > 0 && (
+                <span className="text-xs text-muted-foreground self-center">
+                  Duration: {Math.floor(result.duration / 60)}:{String(Math.floor(result.duration % 60)).padStart(2, "0")}
+                </span>
+              )}
+            </div>
+            {(() => {
+              const preview = result.medias?.find((m) => m.type === "video");
+              const audioPreview = result.medias?.find((m) => m.type === "audio");
+              return (
+                <>
+                  {preview && (
+                    <video controls playsInline preload="metadata" src={preview.url}
+                      className="block w-full max-w-full rounded-xl border border-border max-h-[320px] bg-black" />
+                  )}
+                  {audioPreview && (
+                    <audio controls preload="metadata" src={audioPreview.url} className="w-full" />
+                  )}
+                </>
+              );
+            })()}
+
             {result.images && result.images.length > 0 && (
               <div className="space-y-2">
                 <div className="text-[13px] font-semibold">Images ({result.images.length})</div>
                 <div className="grid grid-cols-3 gap-2">
                   {result.images.map((img, i) => (
                     <div key={i} className="space-y-1">
+                      <label className="flex items-center gap-1.5 text-xs font-semibold">
+                        <input type="checkbox" checked={selectedImages.has(i)}
+                          onChange={() => setSelectedImages((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(i)) next.delete(i); else next.add(i);
+                            return next;
+                          })} />
+                        Image {i + 1}
+                      </label>
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img src={img} alt={`Image ${i + 1}`} className="block w-full rounded-lg border border-border aspect-square object-cover" />
                       <Button type="button" size="sm" variant="secondary" className="w-full"
@@ -662,9 +731,11 @@ function SaverTab() {
                     </div>
                   ))}
                 </div>
-                <Button type="button" size="sm" className="w-full"
-                  onClick={() => result.images?.forEach((img, i) => void forceDownload(img, `${result.title || "image"}_img${i + 1}.jpg`))}>
-                  <Download size={14} /> Download Selected ({result.images.length})
+                <Button type="button" size="sm" className="w-full" disabled={selectedImages.size === 0}
+                  onClick={() => result.images?.forEach((img, i) => {
+                    if (selectedImages.has(i)) void forceDownload(img, `${result.title || "image"}_img${i + 1}.jpg`);
+                  })}>
+                  <Download size={14} /> Download Selected ({selectedImages.size})
                 </Button>
               </div>
             )}
@@ -778,12 +849,26 @@ function SaverTab() {
             </Button>
           )}
         </CardHeader>
-        <CardContent className="w-full min-w-0 max-w-full overflow-hidden">
+        <CardContent className="w-full min-w-0 max-w-full overflow-hidden space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            {(["all", "videos", "pictures", "audios"] as const).map((f) => (
+              <Button key={f} type="button" size="sm"
+                variant={historyFilter === f ? "default" : "secondary"}
+                onClick={() => setHistoryFilter(f)}>
+                {f === "all" ? "All" : f === "videos" ? "Videos" : f === "pictures" ? "Pictures" : "Audios"}
+              </Button>
+            ))}
+          </div>
           {history.length === 0 ? (
             <p className="text-[13px] text-muted-foreground">এখনো কোনো ভিডিও ফেচ করা হয়নি।</p>
           ) : (
             <ul className="space-y-2">
-              {history.map((h) => {
+              {history.filter((h) => {
+                if (historyFilter === "all") return true;
+                if (historyFilter === "pictures") return (h.result?.images?.length || 0) > 0;
+                if (historyFilter === "audios") return (h.result?.medias || []).some((m) => m.type === "audio");
+                return (h.result?.medias || []).some((m) => m.type === "video");
+              }).map((h) => {
                 const meta = PLATFORM_META[h.platform];
                 const Icon = meta.icon;
                 const clickable = !!h.result;
