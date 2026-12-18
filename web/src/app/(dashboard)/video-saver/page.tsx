@@ -6,7 +6,6 @@ import { ALL_FORMATS, BlobSource, BufferTarget, Conversion, Input as MediaInput,
 import {
   Download,
   Scissors,
-  ClipboardPaste,
   X,
   Link2,
   CheckCircle2,
@@ -617,10 +616,6 @@ function SaverTab() {
             <div className="text-[13px] text-warning bg-warning/10 border border-warning/20 rounded-xl px-3.5 py-2.5 break-words">{remoteNotice}</div>
           )}
           <div className="flex w-full min-w-0 max-w-full gap-2">
-            <Button type="button" variant="secondary" className="shrink-0"
-              onClick={async () => { try { setUrl(await navigator.clipboard.readText()); } catch {} }}>
-              Paste
-            </Button>
             <Input
               value={url}
               onChange={(e) => setUrl(e.target.value)}
