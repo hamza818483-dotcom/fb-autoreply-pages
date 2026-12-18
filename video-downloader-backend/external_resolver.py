@@ -359,13 +359,17 @@ def _ytdl_pick(prepared: dict, key: str, base: str) -> str:
 
 
 def _find_prepared(data: dict) -> dict:
-    """Locate the prepared selector map, top-level or nested."""
-    if isinstance(data.get("prepared"), dict):
-        return data["prepared"]
+    """Locate the prepared selector map, top-level or nested.
+
+    Live shape (verified 2026-12-18): prepared = {ttlMs, views: {
+    "video:1080": {...}, "audio:140": {...}, "m4a:140": {...}}}.
+    """
+    if not isinstance(data, dict):
+        return {}
+    if any(k.startswith(("video:", "audio:", "m4a:")) for k in data):
+        return data
     for value in data.values():
         if isinstance(value, dict):
-            if any(k.startswith(("video:", "audio:", "m4a:")) for k in value):
-                return value
             found = _find_prepared(value)
             if found:
                 return found
@@ -374,7 +378,7 @@ def _find_prepared(data: dict) -> dict:
 def _format_sizes(data: dict) -> dict[str, int]:
     """Map formatId -> sizeBytes from whichever list the resolver returns."""
     sizes: dict[str, int] = {}
-    candidates = [data.get("formats"), data.get("format"), data.get("views")]
+    candidates = [data.get("formats"), data.get("format"), data.get("views"), data.get("video")]
     prepared = data.get("prepared")
     if isinstance(prepared, dict):
         candidates += [prepared.get("formats"), prepared.get("views")]

@@ -156,3 +156,27 @@ class RoutingAndConfigTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class YouTubePreparedViewsTest(unittest.TestCase):
+    def test_live_prepared_views_shape(self):
+        """Live resolver shape: prepared.views holds the selector map."""
+        payload = {
+            "videoId": "yG7Z8FbD5Rs",
+            "title": "Test",
+            "durationSeconds": 212,
+            "video": [{"formatId": "720", "height": 720, "sizeBytes": 23700000}],
+            "prepared": {"ttlMs": 600000, "views": {
+                "video:720": {"status": "ready", "url": "https://ytdownloader.tech/api/file?token=<redacted>", "formatId": "720"},
+                "m4a:140": {"status": "ready", "url": "https://ytdownloader.tech/api/file?token=<redacted>"},
+                "audio:140": {"status": "ready", "token": "tok"},
+            }},
+        }
+        er._yt_cache.clear()
+        with patch.object(er, "_http_post_json", return_value=payload):
+            result = er._resolve_youtube_once("https://youtu.be/yG7Z8FbD5Rs")
+        ids = [m["format_id"] for m in result["medias"]]
+        self.assertIn("youtube-720", ids)
+        self.assertIn("youtube-m4a-128", ids)
+        self.assertIn("youtube-mp3-320", ids)
+        self.assertEqual(result["medias"][0]["filesize"], 23700000)
