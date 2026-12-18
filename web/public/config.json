@@ -1,0 +1,48 @@
+{
+  "maintenance": {
+    "active": false,
+    "message": ""
+  },
+  "retry": {
+    "max_attempts": 2,
+    "backoff_seconds": 1.5
+  },
+  "platforms": {
+    "youtube": true,
+    "facebook": true,
+    "instagram": true,
+    "tiktok": true,
+    "twitter": true,
+    "pinterest": true
+  },
+  "extra_allowed_domains": [],
+  "resolvers": {
+    "youtube": {
+      "base_url": "",
+      "resolve_path": "/api/resolve",
+      "file_path": "/api/file",
+      "mp3_path": "/api/mp3"
+    },
+    "tiktok": {
+      "base_url": "",
+      "resolve_path": "/api/resolve",
+      "file_path": "/api/file"
+    },
+    "facebook": {
+      "base_url": "",
+      "resolve_path": "/api/resolve",
+      "file_path": "/api/file"
+    },
+    "instagram": {
+      "base_url": "",
+      "resolve_path": "/api/resolve",
+      "file_path": "/api/file"
+    },
+    "terabox": {
+      "base_url": "",
+      "resolve_path": "/api/resolve",
+      "file_path": "/api/file"
+    }
+  },
+  "updated_at": "2026-12-18"
+}
