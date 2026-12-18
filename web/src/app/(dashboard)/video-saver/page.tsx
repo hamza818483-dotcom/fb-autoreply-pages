@@ -948,11 +948,28 @@ const MAX_CLIP_SOURCE_MB = 300; // soft warning threshold for in-browser process
 
 function DownloadsTab() {
   const [items, setItems] = React.useState<HistoryItem[]>([]);
+  const [openId, setOpenId] = React.useState<string | null>(null);
   React.useEffect(() => { setItems(loadHistory(SAVER_HISTORY_KEY)); }, []);
   const downloaded = items.filter((h) => h.status === "downloaded" || h.status === "ready");
   function clearAll() {
     window.localStorage.removeItem(SAVER_HISTORY_KEY);
     setItems([]);
+    setOpenId(null);
+  }
+  function deleteItem(id: string) {
+    const next = items.filter((h) => h.id !== id);
+    window.localStorage.setItem(SAVER_HISTORY_KEY, JSON.stringify(next));
+    setItems(next);
+    if (openId === id) setOpenId(null);
+  }
+  function openUrl(h: HistoryItem): string | null {
+    // Downloaded file browser e save thake na, tai proxy diye abar stream
+    // kore open/play kora hoy (fresh token, APK library-r moto open).
+    const media = h.result?.medias?.find((m) => m.type === "video") || h.result?.medias?.[0];
+    if (h.originalUrl && media?.format_id) {
+      return `/api/video-downloader/media?url=${encodeURIComponent(h.originalUrl)}&format_id=${encodeURIComponent(media.format_id)}&filename=${encodeURIComponent(h.result?.title || "video")}`;
+    }
+    return media?.url || h.originalUrl || null;
   }
   return (
     <Card className="w-full min-w-0 max-w-full overflow-hidden">
@@ -982,11 +999,25 @@ function DownloadsTab() {
                 {PLATFORM_META[h.platform]?.label || h.platform} · {new Date(h.at).toLocaleString()} · {h.status === "downloaded" ? "Downloaded" : "Ready"}
               </p>
             </div>
-            {h.originalUrl && (
-              <a href={h.originalUrl} target="_blank" rel="noreferrer" className="shrink-0 text-[12px] font-semibold text-primary hover:underline">Link</a>
-            )}
+            <div className="flex shrink-0 items-center gap-2">
+              <Button type="button" size="sm" variant="secondary" onClick={() => setOpenId(openId === h.id ? null : h.id)}>
+                {openId === h.id ? "Bondho" : "Open"}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => deleteItem(h.id)} aria-label="Delete">
+                <Trash2 size={15} className="text-destructive" />
+              </Button>
+            </div>
           </div>
         ))}
+        {downloaded.filter((h) => h.id === openId).map((h) => {
+          const src = openUrl(h);
+          return src ? (
+            <div key={`open-${h.id}`} className="space-y-2">
+              <video src={src} controls autoPlay className="w-full rounded-xl border border-border bg-black max-h-[360px]" />
+              <a href={src} download className="inline-block text-[12px] font-semibold text-primary hover:underline">Abar download korun</a>
+            </div>
+          ) : null;
+        })}
       </CardContent>
     </Card>
   );
