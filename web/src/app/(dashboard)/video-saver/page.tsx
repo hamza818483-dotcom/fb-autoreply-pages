@@ -1051,6 +1051,7 @@ function CutterTab() {
   const [diagnosticDetails, setDiagnosticDetails] = React.useState("");
   const [successDiagnostics, setSuccessDiagnostics] = React.useState("");
   const [sizeWarning, setSizeWarning] = React.useState("");
+  const [instantCutState, setInstantCutState] = React.useState("");
   const [history, setHistory] = React.useState<HistoryItem[]>([]);
 
   React.useEffect(() => {
@@ -1483,18 +1484,36 @@ function CutterTab() {
 
             {!processing ? (
               <div className="space-y-2">
-                <Button type="button" className="w-full" disabled={!duration || !remoteUrl.trim()}
-                  onClick={() => {
+                <Button type="button" className="w-full" disabled={!remoteUrl.trim() || instantCutState === "loading"}
+                  onClick={async () => {
                     const startSec = toSeconds(start) ?? 0;
                     const endSec = toSeconds(end) ?? duration;
-                    const a = document.createElement("a");
-                    a.href = `/api/video-downloader/clip?url=${encodeURIComponent(remoteUrl.trim())}&start=${startSec}&end=${endSec}`;
-                    a.download = "clip.mp4";
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
+                    setInstantCutState("loading");
+                    setErrorMsg("");
+                    try {
+                      const res = await fetch(`/api/video-downloader/clip?url=${encodeURIComponent(remoteUrl.trim())}&start=${startSec}&end=${endSec}`);
+                      if (!res.ok) {
+                        const data = await res.json().catch(() => ({}));
+                        throw new Error(data.detail || data.message || `Clip server HTTP ${res.status}`);
+                      }
+                      const blob = await res.blob();
+                      if (!blob.size) throw new Error("Clip file empty esheche, abar try korun.");
+                      const blobUrl = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = blobUrl;
+                      a.download = `clip-${start.replace(/:/g, "")}-${end.replace(/:/g, "")}.mp4`;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+                      setInstantCutState("done");
+                    } catch (e) {
+                      setInstantCutState("");
+                      setErrorMsg("Instant cut hoy nai — " + (e instanceof Error ? e.message : "unknown error"));
+                    }
                   }}>
-                  <Scissors size={16} /> Instant Cut &amp; Download
+                  {instantCutState === "loading" ? <Loader2 size={16} className="animate-spin" /> : <Scissors size={16} />}
+                  {instantCutState === "loading" ? "Cut hocche..." : instantCutState === "done" ? "Instant Cut hoye geche — abar cut korun" : "Instant Cut & Download"}
                 </Button>
                 <Button type="button" variant="secondary" className="w-full" onClick={handleCutAndSave} disabled={!duration}>
                   <Scissors size={16} /> Cut &amp; Save (browser)

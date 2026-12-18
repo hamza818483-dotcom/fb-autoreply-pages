@@ -84,7 +84,7 @@ export async function GET(request: Request) {
     });
     const data = await lookup.json().catch(() => ({})) as {
       detail?: string | { message?: string; code?: string; cause?: string; hint?: string };
-      medias?: Array<{ url?: string; format_id?: string; vcodec?: string; ext?: string }>;
+      medias?: Array<{ url?: string; format_id?: string; vcodec?: string; ext?: string; height?: number }>;
     };
     if (!lookup.ok) {
       const detail = data.detail;
@@ -99,9 +99,10 @@ export async function GET(request: Request) {
 
     const formatId = new URL(request.url).searchParams.get("format_id");
     if (formatId && !/^[A-Za-z0-9._+-]{1,80}$/.test(formatId)) return error(request, "The selected format is invalid.");
+    const videoMedias = (data.medias || []).filter((item) => item.url && item.vcodec && item.vcodec !== "none");
     const selected = formatId
       ? (data.medias || []).find((item) => item.url && item.format_id === formatId)
-      : (data.medias || []).find((item) => item.url && item.vcodec && item.vcodec !== "none");
+      : videoMedias.find((item) => (item.height || 0) > 0 && (item.height || 0) <= 480) || videoMedias[videoMedias.length - 1];
     if (!selected?.url) return error(request, "The selected download format is no longer available. Fetch the link again.", 404);
 
     const range = request.headers.get("Range");
