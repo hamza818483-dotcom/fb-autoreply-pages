@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -18,9 +19,51 @@ logger = logging.getLogger("video_extractor")
 
 app = FastAPI(title="Self-hosted Video Extractor", version="2.0.0")
 API_KEY = os.environ.get("API_KEY", "")
-# Paste prefetch + Fetch + media proxy can extract at once; a single
+# Prefetch + Fetch + media proxy can extract at once; a single
 # non-blocking slot turned that into 429 'quota' errors for the user.
-EXTRACTION_LOCK = threading.BoundedSemaphore(3)
+# Extraction is just waiting on the resolver over HTTP, no heavy CPU/RAM
+# work on Render, so concurrency can be high. The old limit of 1 was the
+# bug. 20 is only a sanity cap against runaway abuse.
+EXTRACTION_LOCK = threading.BoundedSemaphore(20)
+
+# Extract cache + single-flight: the same link is resolved by paste
+# prefetch, Fetch, preview and download proxy within minutes. Without a
+# cache each one re-ran the slow resolver (15-50s for Facebook) and
+# queued behind the others. Now one extraction serves them all.
+_EXTRACT_CACHE: dict[str, tuple[float, dict]] = {}
+_EXTRACT_INFLIGHT: dict[str, threading.Event] = {}
+_EXTRACT_CACHE_LOCK = threading.Lock()
+_EXTRACT_CACHE_TTL = 600.0
+
+
+def extract_cached(source_url: str):
+    while True:
+        with _EXTRACT_CACHE_LOCK:
+            hit = _EXTRACT_CACHE.get(source_url)
+            if hit and time.time() - hit[0] < _EXTRACT_CACHE_TTL:
+                return hit[1]
+            event = _EXTRACT_INFLIGHT.get(source_url)
+            if event is None:
+                event = threading.Event()
+                _EXTRACT_INFLIGHT[source_url] = event
+                break
+        event.wait(timeout=120)
+    try:
+        if not EXTRACTION_LOCK.acquire(timeout=90):
+            raise HTTPException(status_code=429, detail="The extractor is busy. Please retry shortly.")
+        try:
+            result = extract_video_info(source_url)
+        finally:
+            EXTRACTION_LOCK.release()
+        with _EXTRACT_CACHE_LOCK:
+            if len(_EXTRACT_CACHE) > 64:
+                _EXTRACT_CACHE.clear()
+            _EXTRACT_CACHE[source_url] = (time.time(), result)
+        return result
+    finally:
+        with _EXTRACT_CACHE_LOCK:
+            _EXTRACT_INFLIGHT.pop(source_url, None)
+        event.set()
 
 
 @app.on_event("startup")
@@ -124,12 +167,9 @@ def extract(
         )
 
     source_url = validate_source(url)
-    if not EXTRACTION_LOCK.acquire(timeout=90):
-        raise HTTPException(status_code=429, detail="The extractor is busy. Please retry shortly.")
-
     try:
         try:
-            return extract_video_info(source_url)
+            return extract_cached(source_url)
         except HTTPException:
             raise
         except Exception as exc:
@@ -144,7 +184,6 @@ def extract(
             })
     finally:
         gc.collect()
-        EXTRACTION_LOCK.release()
 
 
 @app.get("/clip")
@@ -165,7 +204,7 @@ def clip(
     if end <= start or end - start > 3600:
         raise HTTPException(status_code=400, detail="Clip span must be between 0 and 3600 seconds.")
     source_url = validate_source(url)
-    info = extract_video_info(source_url)
+    info = extract_cached(source_url)
     medias = [m for m in info.get("medias", []) if m.get("url")]
     selected = None
     if format_id:
