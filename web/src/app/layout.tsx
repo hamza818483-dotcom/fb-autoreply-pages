@@ -24,6 +24,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             export (above) isn't being emitted correctly under the
             @cloudflare/next-on-pages edge runtime adapter used here. */}
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+        <meta name="author" content="Amir Hamza Rafi, ATLAS" />
+        <script dangerouslySetInnerHTML={{ __html: "console.log('%cATLAS\\nOwner: Amir Hamza Rafi','color:#0ea5e9;font-weight:bold;font-size:16px')" }} />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
