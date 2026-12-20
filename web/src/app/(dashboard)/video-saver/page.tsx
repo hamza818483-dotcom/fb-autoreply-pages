@@ -293,8 +293,8 @@ function formatFileSize(bytes?: number) {
 }
 
 function getYouTubeId(url: string) {
-  const m = url.match(/^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=)([^#&?]*).*/);
-  return m && m[2].length === 11 ? m[2] : null;
+  const m = url.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/|v\/))([A-Za-z0-9_-]{11})/);
+  return m ? m[1] : null;
 }
 
 async function forceDownload(url: string, filename: string) {
@@ -715,12 +715,34 @@ function SaverTab() {
               )}
             </div>
             {(() => {
-              const preview = result.medias?.find((m) => m.type === "video");
+              // Resolver file URLs ignore Range and the first format is the
+              // largest, so direct preview never starts on phones. YouTube
+              // previews use the embed player (instant play); other platforms
+              // stream a <=480p format through our inline media proxy.
+              const videos = (result.medias || []).filter((m) => m.type === "video");
+              const heightOf = (m: DownloaderMedia) => {
+                const n = Number((m.format_id || "").match(/(\d{3,4})/)?.[1] || (m.quality || "").match(/(\d{3,4})/)?.[1] || 0);
+                return n;
+              };
+              const preview = videos.filter((m) => heightOf(m) > 0 && heightOf(m) <= 480)
+                .sort((a, b) => heightOf(b) - heightOf(a))[0] || videos[videos.length - 1];
+              const source = url.trim();
+              const previewSrc = preview?.format_id && isValidUrl(source)
+                ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(preview.format_id)}&inline=1`
+                : preview?.url;
               const audioPreview = result.medias?.find((m) => m.type === "audio");
               return (
                 <>
-                  {preview && (
-                    <video controls playsInline preload="metadata" src={preview.url}
+                  {ytId ? (
+                    <iframe
+                      src={`https://www.youtube.com/embed/${ytId}`}
+                      title={result.title || "YouTube preview"}
+                      allow="accelerometer; autoplay; encrypted-media; picture-in-picture"
+                      allowFullScreen
+                      className="block w-full max-w-full aspect-video rounded-xl border border-border bg-black"
+                    />
+                  ) : preview && (
+                    <video controls playsInline preload="metadata" src={previewSrc}
                       className="block w-full max-w-full rounded-xl border border-border max-h-[320px] bg-black" />
                   )}
                   {audioPreview && (

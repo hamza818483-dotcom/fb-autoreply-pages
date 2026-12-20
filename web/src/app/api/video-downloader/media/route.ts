@@ -133,7 +133,7 @@ export async function GET(request: Request) {
     const headers = new Headers({
       "Content-Type": contentType,
       "Cache-Control": "no-store",
-      "Content-Disposition": `attachment; filename="${asciiName}.${extension}"; filename*=UTF-8''${encodedName}.${extension}`,
+      "Content-Disposition": `${new URL(request.url).searchParams.get("inline") === "1" ? "inline" : "attachment"}; filename="${asciiName}.${extension}"; filename*=UTF-8''${encodedName}.${extension}`,
       ...corsHeaders(request),
     });
     for (const name of ["Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"]) {
