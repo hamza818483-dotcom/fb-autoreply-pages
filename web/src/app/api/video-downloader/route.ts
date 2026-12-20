@@ -1,3 +1,5 @@
+import { resolveOnEdge } from "@/lib/video-resolver";
+
 export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
@@ -130,6 +132,35 @@ export async function POST(request: Request) {
     return json({ error: true, message: "All configured ReditApi keys/providers failed or exhausted quota." }, 502, "RAPIDAPI", lastQuota);
   }
 
+  // Cloudflare edge first (instant, no sleep, no concurrency limit);
+  // Render backend only as fallback if the edge resolver fails.
+  try {
+    const data = await resolveOnEdge(source.toString());
+    const host = source.hostname.toLowerCase().replace(/^www\./, "");
+    const platform = host.includes("youtube") || host === "youtu.be" ? "YouTube"
+      : host.includes("facebook") || host === "fb.watch" ? "Facebook"
+      : host.includes("instagram") ? "Instagram"
+      : host.includes("tiktok") ? "TikTok"
+      : host.includes("terabox") ? "TeraBox"
+      : host.includes("threads") ? "Threads"
+      : host.includes("likee") ? "Likee"
+      : host === "x.com" || host.includes("twitter.com") ? "X"
+      : host === "pin.it" || host.includes("pinterest") ? "Pinterest" : "Social media";
+    return json({
+      error: false, provider: "NAYAN", platform, download_supported: true,
+      title: data.title, author: data.author ?? undefined,
+      thumbnail: data.thumbnail ?? undefined, duration: data.duration ?? undefined,
+      source: data.platform, resolved_via: data.resolved_via, images: data.images,
+      medias: data.medias.map((media) => ({
+        url: media.url, quality: media.quality, extension: media.ext,
+        type: media.vcodec !== "none" ? "video" : "audio",
+        data_size: media.filesize ?? undefined, height: media.height ?? undefined,
+        format_id: media.format_id,
+      })),
+    });
+  } catch {
+    // fall through to Render fallback below
+  }
   const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
   const apiKey = process.env.SELF_API_KEY;
   if (!backend || !apiKey) return json({ error: true, message: "Video Saver backend is not configured yet." }, 503);

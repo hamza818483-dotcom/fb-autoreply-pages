@@ -1,3 +1,5 @@
+import { resolveOnEdge } from "@/lib/video-resolver";
+
 export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
@@ -63,9 +65,6 @@ export async function OPTIONS(request: Request) {
 }
 
 export async function GET(request: Request) {
-  const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
-  const apiKey = process.env.SELF_API_KEY;
-  if (!backend || !apiKey) return error(request, "Video Saver backend is not configured yet.", 503);
 
   const sourceValue = new URL(request.url).searchParams.get("url");
   if (!sourceValue || sourceValue.length > 4096) return error(request, "Please provide a video URL.");
@@ -76,25 +75,23 @@ export async function GET(request: Request) {
   }
 
   try {
-    const endpoint = new URL("/extract", backend);
-    endpoint.searchParams.set("url", source.toString());
-    const lookup = await fetchWithRetry(endpoint.toString(), {
-      headers: { "x-api-key": apiKey, "Accept": "application/json" },
-      signal: AbortSignal.timeout(110000),
-    });
-    const data = await lookup.json().catch(() => ({})) as {
-      detail?: string | { message?: string; code?: string; cause?: string; hint?: string };
-      medias?: Array<{ url?: string; format_id?: string; vcodec?: string; ext?: string; height?: number }>;
-    };
-    if (!lookup.ok) {
-      const detail = data.detail;
-      const message = typeof detail === "string" ? detail
-        : detail && typeof detail.message === "string" ? detail.message
-        : "Could not resolve this video.";
-      const diagnostic = detail && typeof detail === "object"
-        ? [detail.code, detail.cause, detail.hint].filter(Boolean).join(" — ")
-        : "";
-      return error(request, diagnostic ? `${message} ${diagnostic}` : message, lookup.status);
+    // Edge resolver first (cached, instant); Render only as fallback.
+    let data: { medias?: Array<{ url?: string; format_id?: string; vcodec?: string; ext?: string; height?: number | null }> };
+    try {
+      data = await resolveOnEdge(source.toString());
+    } catch {
+      const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
+      const apiKey = process.env.SELF_API_KEY;
+      if (!backend || !apiKey) return error(request, "Could not resolve this video.", 502);
+      const endpoint = new URL("/extract", backend);
+      endpoint.searchParams.set("url", source.toString());
+      const lookup = await fetchWithRetry(endpoint.toString(), {
+        headers: { "x-api-key": apiKey, "Accept": "application/json" },
+        signal: AbortSignal.timeout(110000),
+      });
+      const body = await lookup.json().catch(() => ({})) as typeof data & { detail?: string };
+      if (!lookup.ok) return error(request, typeof body.detail === "string" ? body.detail : "Could not resolve this video.", lookup.status);
+      data = body;
     }
 
     const formatId = new URL(request.url).searchParams.get("format_id");
