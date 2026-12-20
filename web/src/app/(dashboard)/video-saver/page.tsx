@@ -317,7 +317,7 @@ async function forceDownload(url: string, filename: string) {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function friendlyFetchError(status: number, message?: string) {
-  if (status === 429) return "অনেক বেশি request হয়েছে / quota শেষ হতে পারে। একটু পরে আবার চেষ্টা করুন।";
+  if (status === 429) return "Server ব্যস্ত আছে, একটু পরে আবার Fetch দিন।";
   if (status === 401 || status === 403) return message || "Permission/token সমস্যার কারণে ভিডিও আনা যায়নি।";
   if (status === 404) return message || "ভিডিওটি পাওয়া যায়নি — link ঠিক আছে কিনা দেখুন।";
   if (status >= 500) return message || "Server সাময়িকভাবে সাড়া দিচ্ছে না। আবার চেষ্টা করুন।";
@@ -340,16 +340,16 @@ async function fetchVideoInfoWithRetry(
       onQuota(res.headers);
       const data = await res.json().catch(() => ({}));
       if (res.ok && !data.error) return data;
-      const retryable = data.retryable === true || [502, 503, 504].includes(res.status);
+      const retryable = data.retryable === true || [429, 502, 503, 504].includes(res.status);
       lastError = new Error(friendlyFetchError(res.status, data.message));
       if (!retryable || attempt === 3) throw lastError;
     } catch (e) {
       lastError = e instanceof Error ? e : new Error("Network সমস্যা হয়েছে।");
-      const permanent = /Permission|quota|পাওয়া যায়নি|সঠিক|supported/i.test(lastError.message);
+      const permanent = /Permission|পাওয়া যায়নি|সঠিক|supported/i.test(lastError.message);
       if (permanent || attempt === 3) throw lastError;
     }
     onRetry(attempt + 1);
-    await sleep(700 * 2 ** (attempt - 1));
+    await sleep(2500 * 2 ** (attempt - 1));
   }
   throw lastError || new Error("ভিডিও আনা যায়নি।");
 }

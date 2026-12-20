@@ -18,7 +18,9 @@ logger = logging.getLogger("video_extractor")
 
 app = FastAPI(title="Self-hosted Video Extractor", version="2.0.0")
 API_KEY = os.environ.get("API_KEY", "")
-EXTRACTION_LOCK = threading.BoundedSemaphore(1)
+# Paste prefetch + Fetch + media proxy can extract at once; a single
+# non-blocking slot turned that into 429 'quota' errors for the user.
+EXTRACTION_LOCK = threading.BoundedSemaphore(3)
 
 
 @app.on_event("startup")
@@ -122,7 +124,7 @@ def extract(
         )
 
     source_url = validate_source(url)
-    if not EXTRACTION_LOCK.acquire(blocking=False):
+    if not EXTRACTION_LOCK.acquire(timeout=90):
         raise HTTPException(status_code=429, detail="The extractor is busy. Please retry shortly.")
 
     try:
