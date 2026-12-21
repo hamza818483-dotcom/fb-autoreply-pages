@@ -190,6 +190,57 @@ function pushHistory(key: string, item: HistoryItem) {
   return next;
 }
 
+
+/* Refresh persistence: link/result/thumbnail (localStorage) and the
+ * in-progress download bytes (IndexedDB) survive a page refresh, so a
+ * download auto-resumes from the exact byte instead of stopping. */
+const SAVER_SESSION_KEY = "video-saver:session-v1";
+const SAVER_DOWNLOAD_KEY = "video-saver:download-v1";
+const SAVER_TAB_KEY = "video-saver:tab-v1";
+
+function idbOpen(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("video-saver-downloads", 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore("chunks", { autoIncrement: true }); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbAddChunk(blob: Blob) {
+  const db = await idbOpen();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("chunks", "readwrite");
+    tx.objectStore("chunks").add(blob);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+async function idbLoadChunks(): Promise<Uint8Array[]> {
+  const db = await idbOpen();
+  const blobs = await new Promise<Blob[]>((resolve, reject) => {
+    const req = db.transaction("chunks", "readonly").objectStore("chunks").getAll();
+    req.onsuccess = () => resolve((req.result || []) as Blob[]);
+    req.onerror = () => reject(req.error);
+  });
+  db.close();
+  const out: Uint8Array[] = [];
+  for (const b of blobs) out.push(new Uint8Array(await b.arrayBuffer()));
+  return out;
+}
+async function idbClearChunks() {
+  try {
+    const db = await idbOpen();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("chunks", "readwrite");
+      tx.objectStore("chunks").clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch { /* storage unavailable: in-memory download still works */ }
+}
+
 /* ----------------------------------------------------------------------
  * Tabs shell
  * ------------------------------------------------------------------- */
@@ -198,7 +249,12 @@ type Tab = "saver" | "downloads" | "cutter";
 
 export default function VideoSaverPage() {
   const { profile } = useAuth();
-  const [tab, setTab] = React.useState<Tab>("saver");
+  const [tab, setTabState] = React.useState<Tab>("saver");
+  React.useEffect(() => {
+    const saved = window.localStorage.getItem(SAVER_TAB_KEY);
+    if (saved === "saver" || saved === "downloads" || saved === "cutter") setTabState(saved);
+  }, []);
+  const setTab = (t: Tab) => { setTabState(t); try { window.localStorage.setItem(SAVER_TAB_KEY, t); } catch {} };
 
   if (profile?.role !== "super_admin") {
     return (
@@ -381,6 +437,11 @@ function SaverTab() {
     filename: string;
     paused: boolean;
     cancelled: boolean;
+    sourceUrl: string;
+    resultSnapshot: DownloaderResult | null;
+    pending: Uint8Array[];
+    pendingBytes: number;
+    idbQueue: Promise<void>;
   } | null>(null);
   const [thumbQuality, setThumbQuality] = React.useState("maxresdefault");
   const [history, setHistory] = React.useState<HistoryItem[]>([]);
@@ -388,6 +449,102 @@ function SaverTab() {
   const [remoteNotice, setRemoteNotice] = React.useState("");
   const [selectedImages, setSelectedImages] = React.useState<Set<number>>(new Set());
   const [historyFilter, setHistoryFilter] = React.useState<"all" | "videos" | "pictures" | "audios">("all");
+
+  const restoredRef = React.useRef(false);
+  const lastMetaSaveRef = React.useRef(0);
+
+  function saveDownloadMeta(status: "downloading" | "paused" | "error") {
+    const job = downloadRef.current;
+    if (!job) return;
+    try {
+      window.localStorage.setItem(SAVER_DOWNLOAD_KEY, JSON.stringify({
+        idx: job.idx, filename: job.filename, media: job.media, received: job.received,
+        total: job.total, status, sourceUrl: job.sourceUrl, result: job.resultSnapshot,
+      }));
+    } catch {}
+  }
+  function clearDownloadMeta() {
+    try { window.localStorage.removeItem(SAVER_DOWNLOAD_KEY); } catch {}
+    void idbClearChunks();
+  }
+  function flushChunksToIdb() {
+    const job = downloadRef.current;
+    if (!job || job.pendingBytes === 0) return;
+    const blob = new Blob(job.pending as BlobPart[]);
+    job.pending = []; job.pendingBytes = 0;
+    job.idbQueue = job.idbQueue.then(() => idbAddChunk(blob)).catch(() => {});
+  }
+
+  // Restore link / result (thumbnail + view) / scroll / download after refresh.
+  React.useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    try { if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual"; } catch {}
+    let savedScroll = 0;
+    try {
+      const raw = window.localStorage.getItem(SAVER_SESSION_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (typeof saved.url === "string") setUrl(saved.url);
+        if (saved.mode === "rapidapi" || saved.mode === "own") setMode(saved.mode);
+        if (saved.result) setResult(saved.result);
+        if (typeof saved.scrollY === "number") savedScroll = saved.scrollY;
+      }
+    } catch {}
+    if (savedScroll > 0) requestAnimationFrame(() => window.scrollTo(0, savedScroll));
+    // Resume an interrupted download from the stored bytes.
+    (async () => {
+      try {
+        const raw = window.localStorage.getItem(SAVER_DOWNLOAD_KEY);
+        if (!raw) return;
+        const meta = JSON.parse(raw);
+        if (!meta?.media?.url) return;
+        const chunks = await idbLoadChunks().catch(() => [] as Uint8Array[]);
+        const received = chunks.reduce((n, c) => n + c.byteLength, 0);
+        downloadRef.current = {
+          controller: null, chunks, received, total: meta.total ?? meta.media.data_size ?? null,
+          media: meta.media, idx: meta.idx ?? 0, filename: meta.filename || "video.mp4",
+          paused: meta.status === "paused", cancelled: false,
+          sourceUrl: meta.sourceUrl || "", resultSnapshot: meta.result || null,
+          pending: [], pendingBytes: 0, idbQueue: Promise.resolve(),
+        };
+        if (meta.result) setResult(meta.result);
+        if (meta.sourceUrl) setUrl(meta.sourceUrl);
+        if (meta.status === "downloading") {
+          setDownloadState({ idx: meta.idx ?? 0, received, total: meta.total ?? null, status: "downloading" });
+          void runManagedDownload();
+        } else {
+          setDownloadState({ idx: meta.idx ?? 0, received, total: meta.total ?? null, status: meta.status === "error" ? "error" : "paused",
+            message: meta.status === "error" ? "Download থেমেছিল — Resume চাপলে আগের জায়গা থেকে আবার শুরু হবে।" : "Paused — Resume চাপলে আগের জায়গা থেকে আবার শুরু হবে।" });
+        }
+      } catch {}
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist link/mode/result/scroll so refresh brings the same view back.
+  React.useEffect(() => {
+    if (!restoredRef.current) return;
+    try {
+      const prev = JSON.parse(window.localStorage.getItem(SAVER_SESSION_KEY) || "{}");
+      window.localStorage.setItem(SAVER_SESSION_KEY, JSON.stringify({ ...prev, url, mode, result }));
+    } catch {}
+  }, [url, mode, result]);
+  React.useEffect(() => {
+    let ticking = false;
+    const onScroll = () => {
+      if (ticking) return; ticking = true;
+      setTimeout(() => {
+        ticking = false;
+        try {
+          const prev = JSON.parse(window.localStorage.getItem(SAVER_SESSION_KEY) || "{}");
+          window.localStorage.setItem(SAVER_SESSION_KEY, JSON.stringify({ ...prev, scrollY: window.scrollY }));
+        } catch {}
+      }, 250);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   React.useEffect(() => {
     setHistory(loadHistory(SAVER_HISTORY_KEY));
@@ -433,9 +590,11 @@ function SaverTab() {
     return promise;
   }
 
+  const prefetchSkipRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     const trimmed = url.trim();
     if (!isValidUrl(trimmed)) return;
+    if (result && prefetchSkipRef.current !== trimmed) { prefetchSkipRef.current = trimmed; return; }
     const timer = setTimeout(() => {
       startPrefetch(trimmed);
     }, 700);
@@ -498,6 +657,7 @@ function SaverTab() {
     job.controller = controller;
     setDownloadingIdx(job.idx);
     setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "downloading" });
+    saveDownloadMeta("downloading");
     try {
       const headers: Record<string, string> = {};
       if (job.received > 0) headers.Range = `bytes=${job.received}-`;
@@ -509,6 +669,8 @@ function SaverTab() {
         // Host Range ignore করেছে — file নষ্ট না করে পরিষ্কার restart.
         job.chunks = [];
         job.received = 0;
+        job.pending = []; job.pendingBytes = 0;
+        job.idbQueue = job.idbQueue.then(() => idbClearChunks()).catch(() => {});
       }
       const rangeTotal = res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1];
       const length = Number(res.headers.get("content-length") || 0);
@@ -520,10 +682,17 @@ function SaverTab() {
         if (done) break;
         if (value) {
           job.chunks.push(value);
+          job.pending.push(value);
+          job.pendingBytes += value.byteLength;
           job.received += value.byteLength;
+          if (job.pendingBytes >= 1024 * 1024) flushChunksToIdb();
           setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "downloading" });
+          const now = Date.now();
+          if (now - lastMetaSaveRef.current > 500) { lastMetaSaveRef.current = now; saveDownloadMeta("downloading"); }
         }
       }
+      flushChunksToIdb();
+      await job.idbQueue.catch(() => {});
       const blob = new Blob(job.chunks as BlobPart[], { type: res.headers.get("content-type") || "application/octet-stream" });
       if (!(await saveVideoFromBlob(blob, job.filename))) {
         const blobUrl = URL.createObjectURL(blob);
@@ -536,30 +705,31 @@ function SaverTab() {
         setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       }
       const doneName = job.filename;
+      clearDownloadMeta();
       downloadRef.current = null;
       setDownloadState(null);
       setHistory(pushHistory(SAVER_HISTORY_KEY, {
         id: crypto.randomUUID(),
         name: doneName,
-        platform: detectPlatform(url.trim()),
+        platform: detectPlatform(job.sourceUrl || url.trim()),
         status: "downloaded",
         at: Date.now(),
-        originalUrl: url.trim(),
-        result: result || undefined,
+        originalUrl: job.sourceUrl || url.trim(),
+        result: job.resultSnapshot || result || undefined,
       }));
     } catch (e) {
+      flushChunksToIdb();
       if (job.cancelled) {
+        clearDownloadMeta();
         downloadRef.current = null;
         setDownloadState(null);
       } else if (job.paused || (e instanceof Error && e.name === "AbortError")) {
+        saveDownloadMeta("paused");
         setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "paused", message: "Paused — Resume চাপলে এখান থেকেই আবার শুরু হবে (host Range support করলে)।" });
-      } else if (job.received === 0) {
-        // CORS/network-এ streaming না হলে আগের মতো নতুন tab fallback.
-        setDownloadState({ idx: job.idx, received: 0, total: job.total, status: "error", message: "Browser থেকে সরাসরি download আটকেছে (CORS/network)। নতুন tab-এ খুলে দেওয়া হলো — ওখান থেকে save করুন।" });
-        window.open(job.media.url, "_blank");
-        downloadRef.current = null;
       } else {
-        setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "error", message: (e instanceof Error ? e.message : "Download মাঝপথে থেমেছে।") + " Resume চাপলে আবার চেষ্টা হবে।" });
+        // নতুন tab-এ jump নয়: এই page-এই error + Resume, পাওয়া bytes থাকে।
+        saveDownloadMeta("error");
+        setDownloadState({ idx: job.idx, received: job.received, total: job.total, status: "error", message: (job.received === 0 ? "Browser থেকে সরাসরি download আটকেছে (CORS/network)।" : (e instanceof Error ? e.message : "Download মাঝপথে থেমেছে।")) + " Resume চাপলে আবার চেষ্টা হবে।" });
       }
     } finally {
       if (downloadRef.current) downloadRef.current.controller = null;
@@ -568,7 +738,11 @@ function SaverTab() {
   }
 
   function handleMediaDownload(media: DownloaderMedia, idx: number) {
-    if (saveVideoFromUrl(media.url, `${result?.title || "video"}.${media.extension}`)) return;
+    const proxyUrl = mode === "own" && media.format_id && isValidUrl(url.trim());
+    // Same-origin proxy হলে app WebView-তেও managed download: progress
+    // MB/total/% এই page-এই দেখা যায়, refresh-এ resume হয়। Direct CDN
+    // link-এই শুধু native saver (CORS এড়াতে)।
+    if (!proxyUrl && saveVideoFromUrl(media.url, `${result?.title || "video"}.${media.extension}`)) return;
     // APK downloads natively, so no CORS. In the browser, fetching the
     // CDN/token URL directly is blocked by CORS for most platforms, so
     // stream through our own media proxy instead: it re-resolves the
@@ -578,11 +752,15 @@ function SaverTab() {
     const downloadUrl = mode === "own" && media.format_id && isValidUrl(source)
       ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(media.format_id)}&filename=${encodeURIComponent(result?.title || "video")}`
       : media.url;
+    void idbClearChunks();
     downloadRef.current = {
       controller: null, chunks: [], received: 0, total: media.data_size || null,
       media: { ...media, url: downloadUrl }, idx, filename: `${result?.title || "video"}.${media.extension}`,
-      paused: false, cancelled: false,
+      paused: false, cancelled: false, sourceUrl: source, resultSnapshot: result,
+      pending: [], pendingBytes: 0, idbQueue: Promise.resolve(),
     };
+    setDownloadState({ idx, received: 0, total: media.data_size || null, status: "downloading" });
+    saveDownloadMeta("downloading");
     void runManagedDownload();
   }
 
@@ -598,7 +776,7 @@ function SaverTab() {
     if (!job) { setDownloadState(null); return; }
     job.cancelled = true;
     job.controller?.abort();
-    if (!job.controller) { downloadRef.current = null; setDownloadState(null); }
+    if (!job.controller) { clearDownloadMeta(); downloadRef.current = null; setDownloadState(null); }
   }
 
   // Download History-তে থাকা পুরনো একটা আইটেমে ক্লিক করলে সেই সময়ের result
@@ -609,9 +787,6 @@ function SaverTab() {
     setResult(h.result);
     setUrl(h.originalUrl || "");
     setErrorMsg("");
-    if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    }
   }
 
   const ytId = getYouTubeId(url.trim());
@@ -849,7 +1024,7 @@ function SaverTab() {
                   {downloadState?.idx === idx && (
                     <div className="border border-border rounded-xl px-3.5 py-3 space-y-2">
                       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                        <span>{formatFileSize(downloadState.received)}{downloadState.total ? ` / ${formatFileSize(downloadState.total)}` : ""}</span>
+                        <span>{(downloadState.received / 1048576).toFixed(2)} MB{downloadState.total ? ` / ${(downloadState.total / 1048576).toFixed(2)} MB` : " / মোট size জানা নেই"}</span>
                         <span>{downloadState.total ? `${Math.min(100, Math.round((downloadState.received / downloadState.total) * 100))}%` : downloadState.status}</span>
                       </div>
                       <div className="h-2 rounded-full bg-muted overflow-hidden">
