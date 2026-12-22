@@ -281,8 +281,8 @@ def _seal_resolve_sync(source_url: str) -> dict:
     import yt_dlp
     opts = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
-        "skip_download": True, "socket_timeout": 20, "retries": 2,
-        "extractor_retries": 2, "http_headers": {
+        "skip_download": True, "socket_timeout": 20, "retries": 1,
+        "extractor_retries": 1, "http_headers": {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
         },
     }
@@ -301,14 +301,26 @@ def _seal_resolve_sync(source_url: str) -> dict:
     progressive, audio_only = [], []
     for f in raw_formats:
         url = f.get("url") or ""
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://"):]
         if not url.startswith("https://"):
             continue
         if f.get("protocol") in ("m3u8", "m3u8_native", "http_dash_segments"):
             continue
-        vcodec = f.get("vcodec") or "none"
-        acodec = f.get("acodec") or "none"
-        has_video = vcodec != "none"
-        has_audio = acodec != "none"
+        vcodec = f.get("vcodec")
+        acodec = f.get("acodec")
+        ext0 = (f.get("ext") or "").lower()
+        if vcodec is None and acodec is None:
+            # Generic/direct-file formats: codec unknown, assume playable.
+            has_video = ext0 not in ("m4a", "mp3", "opus", "ogg", "wav", "aac")
+            has_audio = True
+            vcodec = "unknown" if has_video else "none"
+            acodec = "unknown"
+        else:
+            vcodec = vcodec or "none"
+            acodec = acodec or "none"
+            has_video = vcodec != "none"
+            has_audio = acodec != "none"
         if not has_video and not has_audio:
             continue
         height = f.get("height") or 0
