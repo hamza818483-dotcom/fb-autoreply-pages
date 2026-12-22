@@ -70,7 +70,12 @@ export async function GET(request: Request) {
   if (!sourceValue || sourceValue.length > 4096) return error(request, "Please provide a video URL.");
   let source: URL;
   try { source = new URL(sourceValue); } catch { return error(request, "The video URL is invalid."); }
-  if (!["http:", "https:"].includes(source.protocol) || !ALLOWED_HOSTS.has(source.hostname.toLowerCase())) {
+  const sealMode = new URL(request.url).searchParams.get("seal") === "1";
+  const hostLower = source.hostname.toLowerCase();
+  const privateHost = hostLower === "localhost" || hostLower.endsWith(".local") || hostLower.endsWith(".internal")
+    || /^\d{1,3}(\.\d{1,3}){3}$/.test(hostLower) || hostLower.includes(":");
+  if (!["http:", "https:"].includes(source.protocol) || source.username || source.password
+      || (sealMode ? privateHost : !ALLOWED_HOSTS.has(hostLower))) {
     return error(request, "This video platform is not supported.");
   }
 
@@ -78,17 +83,23 @@ export async function GET(request: Request) {
     // Edge resolver first (cached, instant); Render only as fallback.
     let data: { medias?: Array<{ url?: string; format_id?: string; vcodec?: string; ext?: string; height?: number | null }> };
     try {
+      if (sealMode) throw new Error("seal");
       data = await resolveOnEdge(source.toString());
     } catch {
       const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
       const apiKey = process.env.SELF_API_KEY;
       if (!backend || !apiKey) return error(request, "Could not resolve this video.", 502);
-      const endpoint = new URL("/extract", backend);
-      endpoint.searchParams.set("url", source.toString());
-      const lookup = await fetchWithRetry(endpoint.toString(), {
-        headers: { "x-api-key": apiKey, "Accept": "application/json" },
-        signal: AbortSignal.timeout(110000),
-      });
+      const lookup = sealMode
+        ? await fetchWithRetry(new URL("/seal/resolve", backend).toString(), {
+            method: "POST",
+            headers: { "x-api-key": apiKey, "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({ url: source.toString() }),
+            signal: AbortSignal.timeout(110000),
+          })
+        : await fetchWithRetry((() => { const e = new URL("/extract", backend); e.searchParams.set("url", source.toString()); return e.toString(); })(), {
+            headers: { "x-api-key": apiKey, "Accept": "application/json" },
+            signal: AbortSignal.timeout(110000),
+          });
       const body = await lookup.json().catch(() => ({})) as typeof data & { detail?: string };
       if (!lookup.ok) return error(request, typeof body.detail === "string" ? body.detail : "Could not resolve this video.", lookup.status);
       data = body;

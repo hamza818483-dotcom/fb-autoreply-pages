@@ -74,12 +74,55 @@ export async function POST(request: Request) {
   }
 
   const mode = body.mode === undefined ? "own" : body.mode;
-  if (mode !== "own" && mode !== "rapidapi") return json({ error: true, message: "Unknown downloader mode." }, 400);
+  if (mode !== "own" && mode !== "rapidapi" && mode !== "seal") return json({ error: true, message: "Unknown downloader mode." }, 400);
 
   let source: URL;
   try { source = new URL(body.url); } catch { return json({ error: true, message: "The video URL is invalid." }, 400); }
-  if (!["http:", "https:"].includes(source.protocol) || !ALLOWED_HOSTS.has(source.hostname.toLowerCase())) {
+  const hostLower = source.hostname.toLowerCase();
+  const privateHost = hostLower === "localhost" || hostLower.endsWith(".local") || hostLower.endsWith(".internal")
+    || /^\d{1,3}(\.\d{1,3}){3}$/.test(hostLower) || hostLower.includes(":");
+  if (!["http:", "https:"].includes(source.protocol) || source.username || source.password
+      || (mode === "seal" ? privateHost : !ALLOWED_HOSTS.has(hostLower))) {
     return json({ error: true, message: "This platform is not supported." }, 400);
+  }
+
+  if (mode === "seal") {
+    const backend = process.env.RENDER_API_URL?.trim().replace(/\/+$/, "");
+    const apiKey = process.env.SELF_API_KEY;
+    if (!backend || !apiKey) return json({ error: true, message: "Seal Mode backend is not configured yet." }, 503, "SEAL");
+    try {
+      const upstream = await fetchWithRetry(new URL("/seal/resolve", backend).toString(), {
+        method: "POST",
+        headers: { "x-api-key": apiKey, "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ url: source.toString() }),
+        signal: AbortSignal.timeout(110000),
+      });
+      const data = await upstream.json().catch(() => ({})) as Record<string, unknown>;
+      if (!upstream.ok) {
+        return json({ error: true, message: typeof data.detail === "string" ? data.detail : "Seal Mode could not resolve this link.", retryable: upstream.status >= 500 }, upstream.status, "SEAL");
+      }
+      const formats = Array.isArray(data.formats) ? data.formats as Array<Record<string, unknown>> : [];
+      if (!formats.length) return json({ error: true, message: "Seal Mode found no downloadable format for this link." }, 502, "SEAL");
+      return json({
+        error: false, provider: "SEAL", platform: typeof data.platform === "string" ? data.platform : "Seal Mode",
+        download_supported: true,
+        title: typeof data.title === "string" ? data.title : "Video Found",
+        author: typeof data.author === "string" ? data.author : undefined,
+        thumbnail: typeof data.thumbnail === "string" ? data.thumbnail : undefined,
+        duration: typeof data.duration === "number" ? data.duration : undefined,
+        resolved_via: "seal_yt_dlp", images: [],
+        medias: formats.map((f) => ({
+          url: f.url, quality: f.quality || f.label || "Standard", extension: f.ext || "mp4",
+          type: f.has_video ? "video" : "audio",
+          data_size: typeof f.filesize === "number" ? f.filesize : undefined,
+          height: typeof f.height === "number" ? f.height : undefined,
+          format_id: f.format_id,
+        })),
+      }, 200, "SEAL");
+    } catch (error) {
+      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      return json({ error: true, retryable: true, message: timedOut ? "Seal Mode took too long. Please retry." : "Could not connect to Seal Mode backend. Please retry." }, 502, "SEAL");
+    }
   }
 
   if (mode === "rapidapi") {

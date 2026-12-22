@@ -381,7 +381,7 @@ function friendlyFetchError(status: number, message?: string) {
 }
 
 async function fetchVideoInfoWithRetry(
-  body: { url: string; mode: "rapidapi" | "own" },
+  body: { url: string; mode: "rapidapi" | "own" | "seal" },
   onRetry: (attempt: number) => void,
   onQuota: (headers: Headers) => void,
 ) {
@@ -420,7 +420,7 @@ type ManagedDownload = {
 
 function SaverTab() {
   const [url, setUrl] = React.useState("");
-  const [mode, setMode] = React.useState<"rapidapi" | "own">("own");
+  const [mode, setMode] = React.useState<"rapidapi" | "own" | "seal">("own");
   const [loading, setLoading] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState("");
   const [result, setResult] = React.useState<DownloaderResult | null>(null);
@@ -486,7 +486,7 @@ function SaverTab() {
       if (raw) {
         const saved = JSON.parse(raw);
         if (typeof saved.url === "string") setUrl(saved.url);
-        if (saved.mode === "rapidapi" || saved.mode === "own") setMode(saved.mode);
+        if (saved.mode === "rapidapi" || saved.mode === "own" || saved.mode === "seal") setMode(saved.mode);
         if (saved.result) setResult(saved.result);
         if (typeof saved.scrollY === "number") savedScroll = saved.scrollY;
       }
@@ -738,7 +738,7 @@ function SaverTab() {
   }
 
   function handleMediaDownload(media: DownloaderMedia, idx: number) {
-    const proxyUrl = mode === "own" && media.format_id && isValidUrl(url.trim());
+    const proxyUrl = (mode === "own" || mode === "seal") && media.format_id && isValidUrl(url.trim());
     // Same-origin proxy হলে app WebView-তেও managed download: progress
     // MB/total/% এই page-এই দেখা যায়, refresh-এ resume হয়। Direct CDN
     // link-এই শুধু native saver (CORS এড়াতে)।
@@ -749,8 +749,8 @@ function SaverTab() {
     // source link server-side, picks this format_id, and forwards the
     // bytes with Range support for pause/resume.
     const source = url.trim();
-    const downloadUrl = mode === "own" && media.format_id && isValidUrl(source)
-      ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(media.format_id)}&filename=${encodeURIComponent(result?.title || "video")}`
+    const downloadUrl = (mode === "own" || mode === "seal") && media.format_id && isValidUrl(source)
+      ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(media.format_id)}${mode === "seal" ? "&seal=1" : ""}&filename=${encodeURIComponent(result?.title || "video")}`
       : media.url;
     void idbClearChunks();
     downloadRef.current = {
@@ -814,6 +814,23 @@ function SaverTab() {
           </div>
         </CardHeader>
         <CardContent className="w-full min-w-0 max-w-full space-y-3">
+          <div className="flex w-full min-w-0 items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="text-[13px] font-bold">🦭 Seal Mode {mode === "seal" ? "ON" : "OFF"}</div>
+              <div className="text-[11px] text-muted-foreground break-words">ON korle yt-dlp engine — Facebook, YouTube, Instagram, TikTok, X shoho ১,৭০০+ site er public video + audio. OFF thakle ager instant system.</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mode === "seal"}
+              aria-label="Seal Mode"
+              disabled={loading}
+              onClick={() => setMode(mode === "seal" ? "own" : "seal")}
+              className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${mode === "seal" ? "bg-primary" : "bg-muted"}`}
+            >
+              <span className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition-all ${mode === "seal" ? "left-[22px]" : "left-0.5"}`} />
+            </button>
+          </div>
           {remoteNotice && (
             <div className="text-[13px] text-warning bg-warning/10 border border-warning/20 rounded-xl px-3.5 py-2.5 break-words">{remoteNotice}</div>
           )}
@@ -903,7 +920,7 @@ function SaverTab() {
                 .sort((a, b) => heightOf(b) - heightOf(a))[0] || videos[videos.length - 1];
               const source = url.trim();
               const previewSrc = preview?.format_id && isValidUrl(source)
-                ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(preview.format_id)}&inline=1`
+                ? `/api/video-downloader/media?url=${encodeURIComponent(source)}&format_id=${encodeURIComponent(preview.format_id)}${mode === "seal" ? "&seal=1" : ""}&inline=1`
                 : preview?.url;
               const audioPreview = result.medias?.find((m) => m.type === "audio");
               return (

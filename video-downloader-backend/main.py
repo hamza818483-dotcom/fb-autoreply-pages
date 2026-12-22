@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Body, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 import remote_config
@@ -241,3 +241,151 @@ def clip(
         "Content-Disposition": 'attachment; filename="clip.mp4"',
         "Cache-Control": "no-store",
     })
+
+
+# --- Seal Mode (yt-dlp engine, same engine the Seal Android app uses) ---
+# Own implementation with the yt-dlp library; no Seal app code copied.
+import ipaddress as _ipaddress
+from concurrent.futures import ThreadPoolExecutor as _TPE, TimeoutError as _FutTimeout
+
+_SEAL_EXECUTOR = _TPE(max_workers=4, thread_name_prefix="seal")
+_SEAL_CACHE: dict[str, tuple[float, dict]] = {}
+_SEAL_CACHE_LOCK = threading.Lock()
+
+
+def _validate_seal_source(raw_url: str) -> str:
+    if len(raw_url) > 4096:
+        raise HTTPException(status_code=400, detail="URL is too long.")
+    try:
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid URL.")
+    if parsed.scheme not in ("http", "https") or not host:
+        raise HTTPException(status_code=400, detail="Only HTTP(S) video links are supported.")
+    if parsed.username or parsed.password or port not in (None, 80, 443):
+        raise HTTPException(status_code=400, detail="This URL is not supported.")
+    if host in ("localhost",) or host.endswith((".local", ".internal", ".lan")):
+        raise HTTPException(status_code=400, detail="This URL is not supported.")
+    try:
+        ip = _ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise HTTPException(status_code=400, detail="This URL is not supported.")
+    except ValueError:
+        pass
+    return raw_url
+
+
+def _seal_resolve_sync(source_url: str) -> dict:
+    import yt_dlp
+    opts = {
+        "quiet": True, "no_warnings": True, "noplaylist": True,
+        "skip_download": True, "socket_timeout": 20, "retries": 2,
+        "extractor_retries": 2, "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+        },
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(source_url, download=False)
+    if not info:
+        raise ValueError("No video info found for this link.")
+    if info.get("_type") == "playlist" or info.get("entries"):
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise ValueError("Playlist is empty or private.")
+        info = entries[0]
+    raw_formats = info.get("formats") or []
+    if not raw_formats and info.get("url"):
+        raw_formats = [info]
+    progressive, audio_only = [], []
+    for f in raw_formats:
+        url = f.get("url") or ""
+        if not url.startswith("https://"):
+            continue
+        if f.get("protocol") in ("m3u8", "m3u8_native", "http_dash_segments"):
+            continue
+        vcodec = f.get("vcodec") or "none"
+        acodec = f.get("acodec") or "none"
+        has_video = vcodec != "none"
+        has_audio = acodec != "none"
+        if not has_video and not has_audio:
+            continue
+        height = f.get("height") or 0
+        ext = (f.get("ext") or "mp4").lower()
+        abr = f.get("abr") or f.get("tbr") or 0
+        if has_video and has_audio:
+            label = f"{height}p" if height else (f.get("format_note") or "Video")
+            quality = label
+        elif has_audio:
+            label = f"Audio {int(abr)}kbps" if abr else "Audio"
+            quality = label
+        else:
+            continue  # video-only needs merge; Seal app merges with FFmpeg, web proxy cannot
+        fid = str(f.get("format_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9._+-]{1,80}", fid):
+            fid = f"seal{len(progressive)+len(audio_only)}"
+        item = {
+            "label": label, "quality": quality, "ext": ext, "url": url,
+            "has_audio": has_audio, "has_video": has_video,
+            "filesize": f.get("filesize") or f.get("filesize_approx"),
+            "height": height or None, "format_id": fid,
+            "vcodec": vcodec, "acodec": acodec, "_abr": abr,
+            "_tbr": f.get("tbr") or 0,
+        }
+        (progressive if has_video else audio_only).append(item)
+    progressive.sort(key=lambda x: (x["height"] or 0, x["_tbr"]), reverse=True)
+    seen, videos = set(), []
+    for item in progressive:
+        key = (item["height"], item["ext"])
+        if key in seen:
+            continue
+        seen.add(key)
+        videos.append(item)
+    audio_only.sort(key=lambda x: x["_abr"], reverse=True)
+    formats = (videos[:10] + audio_only[:2])[:12]
+    if not formats:
+        raise ValueError("No direct downloadable format found (video may be private, live, or DRM/HLS-only).")
+    for item in formats:
+        item.pop("_abr", None); item.pop("_tbr", None)
+    return {
+        "status": True,
+        "title": info.get("title") or "Video Found",
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "author": info.get("uploader") or info.get("channel"),
+        "platform": info.get("extractor_key") or info.get("extractor"),
+        "resolved_via": "seal_yt_dlp",
+        "formats": formats,
+        "medias": formats,
+    }
+
+
+@app.post("/seal/resolve")
+def seal_resolve(payload: dict = Body(...), x_api_key: str | None = Header(default=None)):
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="Backend API key is not configured.")
+    if not x_api_key or not hmac.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid API key.")
+    raw_url = payload.get("url") if isinstance(payload, dict) else None
+    if not isinstance(raw_url, str) or len(raw_url) < 8:
+        raise HTTPException(status_code=400, detail="Please provide a valid video URL.")
+    source_url = _validate_seal_source(raw_url.strip())
+    with _SEAL_CACHE_LOCK:
+        hit = _SEAL_CACHE.get(source_url)
+        if hit and time.time() - hit[0] < 600:
+            return hit[1]
+    try:
+        result = _SEAL_EXECUTOR.submit(_seal_resolve_sync, source_url).result(timeout=90)
+    except _FutTimeout:
+        raise HTTPException(status_code=504, detail="Seal Mode resolve timed out. Please retry.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        msg = re.sub(r"https?://\S+", "[source URL]", str(exc))[-400:] or type(exc).__name__
+        raise HTTPException(status_code=502, detail=f"Seal Mode could not resolve this link: {msg}")
+    with _SEAL_CACHE_LOCK:
+        if len(_SEAL_CACHE) > 64:
+            _SEAL_CACHE.clear()
+        _SEAL_CACHE[source_url] = (time.time(), result)
+    return result
